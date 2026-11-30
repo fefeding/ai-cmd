@@ -61,14 +61,22 @@ async function build() {
     //    仅重编必需模块 node-pty；cpu-features 为可选依赖，仅做 CPU 探测，编译失败不影响运行，故跳过。
     console.log('\n2. Rebuilding native modules for Electron...');
     try {
-      const env = { ...process.env };
-      // 让 @electron/rebuild 使用官方 headers 镜像（避免 nodejs.org 404）
-      env.npm_config_disturl = 'https://electronjs.org/headers';
-      env.ELECTRON_BUILDER_BINARIES_MIRROR = env.ELECTRON_BUILDER_BINARIES_MIRROR || 'https://electronjs.org/headers';
-
       const electronVersion = require('electron/package.json').version;
-      const rebuildCmd = `npx --yes @electron/rebuild -f -e ${electronVersion} -m ${projectRoot} -w node-pty`;
-      execSync(rebuildCmd, { stdio: 'inherit', cwd: projectRoot, env });
+      // 用项目内已安装的 @electron/rebuild 编程式 API：
+      // 1) `npx --yes` 在临时目录运行时解析不到项目里的 electron 包；
+      // 2) CLI 4.x 的 `-e` 是 --electron-prebuilt-dir（路径），版本号要用 `-v`；
+      // 3) 固定 node_modules/.bin 路径在 Windows 上不通用。
+      const { rebuild } = require('@electron/rebuild');
+      await rebuild({
+        buildPath: projectRoot,
+        projectRootPath: projectRoot,
+        electronVersion,
+        arch: process.arch,
+        platform: process.platform,
+        force: true,
+        onlyModules: ['node-pty'],
+        headerURL: 'https://electronjs.org/headers',
+      });
       console.log('  ✓ native modules rebuilt');
     } catch (e) {
       console.warn('Native module rebuild failed (non-fatal):', e.message);

@@ -256,7 +256,7 @@ function isElectronIPC(): boolean {
 async function getProxyAddress(): Promise<string> {
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   if (isElectronIPC()) {
-    const api = (window as any).electronAPI;
+    const api = (window as any).electronAPI?.api;
     if (api?.getRdpProxyUrl) {
       // 必须传 connectionId：主进程的 /ws/rdp 缺少它时会以 1008 关闭连接
       const url = await api.getRdpProxyUrl(props.connection?.id);
