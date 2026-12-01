@@ -59,6 +59,16 @@ export function deleteHistory(sessionId: string) {
   return request('/api/ai/deleteHistory', { sessionId }).then(unwrap);
 }
 
+// ========== 混合模式：RDP AI 绑定终端 ==========
+
+export function bindAIShell(sessionId: string, shellSessionId: string | null) {
+  return request('/api/ai/bindShell', { sessionId, shellSessionId }).then(unwrap);
+}
+
+export function getAIBoundShell(sessionId: string) {
+  return request<{ sessionId: string; shellSessionId: string | null }>('/api/ai/getBoundShell', { sessionId }).then(unwrap);
+}
+
 // ========== 系统环境 ==========
 
 export function getSystemContext(sessionId: string) {

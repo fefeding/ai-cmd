@@ -1,11 +1,14 @@
 import * as net from 'net';
 import * as tls from 'tls';
+import { EventEmitter } from 'events';
 import type { WebSocket } from 'ws';
 import { ConnectionService } from './connection.service';
 import {
   connectWithProxy, describeSocketError, errnoToWsa, isDnsResolutionError,
-  isTransientConnectError, SocketPhaseError,
+  isTransientConnectError, looksLikeMacLocalNetworkBlock, MAC_LOCAL_NETWORK_HINT,
+  resolveProxy, SocketPhaseError,
 } from '../utils/proxy';
+import { isLnpRelayEnabled, startTcpRelay, type TcpRelay } from '../utils/tcp-relay';
 
 /**
  * RDCleanPath WebSocket 代理。
@@ -354,12 +357,29 @@ interface RdpTunnelSession {
   tlsSocket: tls.TLSSocket;
   ws: WebSocket;
   createdAt: Date;
+  relay?: TcpRelay;
 }
 
-export class RdpTunnelService {
+export class RdpTunnelService extends EventEmitter {
   private sessions = new Map<string, RdpTunnelSession>();
+  /** 最近一次是否检测到 macOS 本地网络权限拦截（供 /health 暴露给扩展宿主，触发换运行时重启） */
+  private _localNetworkBlocked = false;
 
-  constructor(private connectionService: ConnectionService) {}
+  constructor(private connectionService: ConnectionService) {
+    super();
+  }
+
+  /** 是否检测到本进程被 macOS 本地网络隐私权限拦截 */
+  get localNetworkBlocked(): boolean {
+    return this._localNetworkBlocked;
+  }
+
+  /**
+   * 事件「local-network-blocked」：后端进程被 macOS 本地网络隐私权限拦截，无法访问局域网设备。
+   * VSCode 扩展宿主监听此事件，用宿主自带的 Electron（已获授权的 app）重启后端以继承授权。
+   * 参数为触发拦截的目标 host。
+   */
+  static readonly LOCAL_NETWORK_BLOCKED_EVENT = 'local-network-blocked';
 
   getSessions(): Array<{ id: string; connectionId: string; createdAt: Date }> {
     return Array.from(this.sessions.values()).map((s) => ({
@@ -372,6 +392,7 @@ export class RdpTunnelService {
     if (!s) return;
     if (!s.tlsSocket.destroyed) s.tlsSocket.destroy();
     try { if (s.ws.readyState === 1) s.ws.close(); } catch { /* ignore */ }
+    s.relay?.close();
     this.sessions.delete(id);
   }
 
@@ -392,11 +413,15 @@ export class RdpTunnelService {
     const sessionId = `rdp-tunnel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     // 握手成功后、session 登记前若发送 response 失败，fail() 需要能释放已建立的 TLS 连接
     let activeTlsSocket: tls.TLSSocket | null = null;
+    // macOS LNP 后备通道：失败路径也要关闭，避免 python3 子进程泄漏
+    let activeRelay: TcpRelay | null = null;
 
     const fail = (err: unknown) => {
       const message = describeSocketError(err);
       log(`session ${sessionId} failed: ${message}`);
       if (activeTlsSocket && !activeTlsSocket.destroyed) activeTlsSocket.destroy();
+      activeRelay?.close();
+      activeRelay = null;
       try {
         if (ws.readyState === 1) ws.send(buildRDCleanPathError(toRdpErrorDetail(err)));
       } catch { /* ignore */ }
@@ -419,8 +444,22 @@ export class RdpTunnelService {
         const port = Number(connection.port || 3389);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`无效 RDP 端口: ${port}`);
         log(`session ${sessionId}: connecting to configured RDP server ${host}:${port}`);
-        // 每次握手都按连接配置重新建链（直连 / 系统代理 / 自定义代理）
-        const createSocket = () => connectWithProxy(connection, host, port, 15000, log);
+        // 每次握手都按连接配置重新建链（直连 / 系统代理 / 自定义代理）。
+        // 被 macOS LNP 拦截时，connectTarget 会切换到本地 Python 中转的 loopback 地址。
+        let connectTarget: { host: string; port: number } | null = null;
+        const createSocket = async (): Promise<net.Socket> => {
+          if (connectTarget) {
+            // 本地中转本身就是直连通道，不能再用连接配置里的代理去连 loopback
+            return new Promise<net.Socket>((resolveSocket, rejectSocket) => {
+              const sock = net.createConnection(
+                { host: connectTarget.host, port: connectTarget.port },
+                () => resolveSocket(sock),
+              );
+              sock.once('error', rejectSocket);
+            });
+          }
+          return connectWithProxy(connection, host, port, 15000, log);
+        };
 
         let handshake: RdpHandshakeResult | null = null;
         try {
@@ -438,24 +477,54 @@ export class RdpTunnelService {
         } catch (err) {
           const message = describeSocketError(err);
           log(`session ${sessionId}: 首次 TLS 握手失败: ${message}`);
-          // Electron 宿主用 BoringSSL（KEY_USAGE_BIT_INCORRECT），纯 Node 用 OpenSSL
-          // （ee key too small / handshake failure 等），两种文案都要能触发降级
-          if (!/KEY_USAGE|key usage|ee key|handshake failure/i.test(message)) throw err;
-          log(`session ${sessionId}: 服务端证书 KeyUsage 与协商套件不匹配，尝试受限 TLS 套件`);
-          let lastError: unknown = err;
-          for (const options of RDP_TLS_FALLBACKS) {
-            try {
-              handshake = await connectRdpTls(host, port, request.x224ConnectionRequest, sessionId, log, options, createSocket);
-              break;
-            } catch (fallbackErr) {
-              lastError = fallbackErr;
+          if (looksLikeMacLocalNetworkBlock(err, host, resolveProxy(connection, host, port) !== null)) {
+            this._localNetworkBlocked = true;
+            this.emit(RdpTunnelService.LOCAL_NETWORK_BLOCKED_EVENT, host);
+            if (isLnpRelayEnabled()) {
+              try {
+                log(`session ${sessionId}: 检测到 macOS 本地网络权限拦截，尝试通过 Python 本地中转连接`);
+                activeRelay = await startTcpRelay(host, port, log);
+                connectTarget = { host: activeRelay.host, port: activeRelay.port };
+                if (ws.readyState !== 1) return;
+                handshake = await connectRdpTls(host, port, request.x224ConnectionRequest, sessionId, log, {}, createSocket);
+                log(`session ${sessionId}: 已通过本地中转连上 RDP 服务器`);
+              } catch (relayErr) {
+                activeRelay?.close();
+                activeRelay = null;
+                connectTarget = null;
+                log(`session ${sessionId}: Python 本地中转失败: ${describeSocketError(relayErr)}`);
+                log(`session ${sessionId}: ${MAC_LOCAL_NETWORK_HINT}`);
+                throw err;
+              }
+            } else {
+              if (process.platform === 'darwin' && process.env.AICMD_LNP_RELAY !== '0') {
+                log('session ' + sessionId + ': 宿主没有可用的 Python，无法启用本地中转后备通道');
+              }
+              log(`session ${sessionId}: ${MAC_LOCAL_NETWORK_HINT}`);
+              throw err;
+            }
+          } else if (!/KEY_USAGE|key usage|ee key|handshake failure/i.test(message)) {
+            // Electron 宿主用 BoringSSL（KEY_USAGE_BIT_INCORRECT），纯 Node 用 OpenSSL
+            // （ee key too small / handshake failure 等），两种文案都要能触发降级
+            throw err;
+          } else {
+            log(`session ${sessionId}: 服务端证书 KeyUsage 与协商套件不匹配，尝试受限 TLS 套件`);
+            let lastError: unknown = err;
+            for (const options of RDP_TLS_FALLBACKS) {
+              try {
+                handshake = await connectRdpTls(host, port, request.x224ConnectionRequest, sessionId, log, options, createSocket);
+                break;
+              } catch (fallbackErr) {
+                lastError = fallbackErr;
+              }
+            }
+            if (!handshake) {
+              log(`session ${sessionId}: 受限套件仍无法握手，建议为 RDP 服务器配置同时含 digitalSignature 与 keyEncipherment 的证书`);
+              throw lastError;
             }
           }
-          if (!handshake) {
-            log(`session ${sessionId}: 受限套件仍无法握手，建议为 RDP 服务器配置同时含 digitalSignature 与 keyEncipherment 的证书`);
-            throw lastError;
-          }
         }
+        if (!handshake) throw new Error('TLS 握手未完成');
         const { x224Response, certChain, tlsSocket } = handshake;
         activeTlsSocket = tlsSocket;
 
@@ -465,7 +534,9 @@ export class RdpTunnelService {
         ws.send(responsePdu);
         log(`session ${sessionId}: sent RDCleanPath response (${responsePdu.length} bytes), relay started`);
 
-        this.sessions.set(sessionId, { id: sessionId, connectionId, tlsSocket, ws, createdAt: new Date() });
+        this.sessions.set(sessionId, {
+          id: sessionId, connectionId, tlsSocket, ws, relay: activeRelay || undefined, createdAt: new Date(),
+        });
         this.setupRelay(sessionId, ws, tlsSocket);
       } catch (err) {
         fail(err);

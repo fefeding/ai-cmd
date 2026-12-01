@@ -1,0 +1,344 @@
+/**
+ * RDP 工具定义的唯一来源。
+ *
+ * MCP stdio 入口（mcp-server.ts）与内置 AI Agent（ai.service.ts）都必须从这里取
+ * name -> method 映射，避免再出现 `rdp_screenshot` 被原样当成 method 下发、
+ * 而浏览器端只认 `screenshot` 的协议漂移。
+ */
+
+export type RdpMethod =
+  | 'screenshot'
+  | 'click'
+  | 'type'
+  | 'key'
+  | 'scroll'
+  | 'clipboard'
+  | 'upload'
+  | 'wait'
+  | 'open_url'
+  | 'paste'
+  | 'batch'
+  | 'wait_for';
+
+export interface RdpToolDefinition {
+  /** 暴露给 AI 的工具名，带 rdp_ 前缀 */
+  name: `rdp_${RdpMethod}`;
+  /** 下发到后端 / 浏览器端的真正 method，不带前缀 */
+  method: RdpMethod;
+  description: string;
+  /** MCP inputSchema 与内置 Agent 的 function.parameters 共用同一份 schema */
+  parameters: any;
+  annotations: Record<string, boolean>;
+  /** 代理转发时的默认超时；不传则用 15000ms */
+  timeoutMs?: number;
+}
+
+const readonly = { readOnlyHint: true, idempotentHint: true, openWorldHint: false };
+const guiAction = { readOnlyHint: false, idempotentHint: false, openWorldHint: false };
+const guiIdempotent = { readOnlyHint: false, idempotentHint: true, openWorldHint: false };
+
+export const RDP_TOOLS: RdpToolDefinition[] = [
+  {
+    name: 'rdp_screenshot',
+    method: 'screenshot',
+    description:
+      'Capture the attached remote desktop screen. Returns width/height, a local image path, and the image itself as MCP image content. ' +
+      'Use it to inspect the screen before clicking. Optional region crops the image; coordinates in a cropped image are relative to the crop.',
+    parameters: {
+      type: 'object',
+      properties: {
+        quality: { type: 'number', minimum: 0.1, maximum: 1, description: 'JPEG quality, default 0.7.' },
+        region: {
+          type: 'object',
+          description: 'Optional crop in desktop pixels (coordinates from a full screenshot).',
+          properties: {
+            x: { type: 'integer', minimum: 0 },
+            y: { type: 'integer', minimum: 0 },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: readonly,
+  },
+  {
+    name: 'rdp_click',
+    method: 'click',
+    description: 'Click on the attached remote desktop at desktop pixel coordinates from rdp_screenshot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'integer' },
+        y: { type: 'integer' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'] },
+        doubleClick: { type: 'boolean' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'rdp_type',
+    method: 'type',
+    description:
+      'Type short text into the attached remote desktop via keyboard scancodes. ' +
+      'For URLs, long text or non-ASCII text, use rdp_open_url / rdp_paste instead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        enter: { type: 'boolean' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'rdp_key',
+    method: 'key',
+    description: 'Press a key or shortcut on the attached remote desktop, e.g. Enter, Escape, Ctrl+C.',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: { type: 'string' },
+        modifiers: { type: 'array', items: { type: 'string', enum: ['ctrl', 'shift', 'alt', 'meta'] } },
+      },
+      required: ['key'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'rdp_scroll',
+    method: 'scroll',
+    description: 'Scroll the mouse wheel on the attached remote desktop.',
+    parameters: {
+      type: 'object',
+      properties: { deltaX: { type: 'number' }, deltaY: { type: 'number' } },
+      additionalProperties: false,
+    },
+    annotations: guiIdempotent,
+  },
+  {
+    name: 'rdp_clipboard',
+    method: 'clipboard',
+    description: 'Set the clipboard of the attached remote desktop. Combine with rdp_key Ctrl+V to paste.',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: guiIdempotent,
+  },
+  {
+    name: 'rdp_upload',
+    method: 'upload',
+    description: 'Upload a base64-encoded file into the attached remote desktop via the RDP file channel.',
+    parameters: {
+      type: 'object',
+      properties: { name: { type: 'string' }, dataBase64: { type: 'string' } },
+      required: ['name', 'dataBase64'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+    timeoutMs: 60000,
+  },
+  {
+    name: 'rdp_wait',
+    method: 'wait',
+    description: 'Wait briefly for the remote desktop UI to settle before another screenshot.',
+    parameters: {
+      type: 'object',
+      properties: { ms: { type: 'integer', minimum: 100, maximum: 10000 } },
+      required: ['ms'],
+      additionalProperties: false,
+    },
+    annotations: guiIdempotent,
+  },
+  {
+    name: 'rdp_open_url',
+    method: 'open_url',
+    description:
+      'Open a URL in the remote desktop browser in one step (clipboard + Ctrl+L + Ctrl+V + Enter). ' +
+      'The URL is opened ON THE REMOTE MACHINE, so it can reach hosts that only that machine can see. ' +
+      'Only http(s) URLs are accepted. Prefer this over rdp_type for addresses: faster and avoids keyboard-layout errors.',
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Full http(s) URL to open on the remote machine.' } },
+      required: ['url'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'rdp_paste',
+    method: 'paste',
+    description: 'Put text on the remote desktop clipboard and paste it with Ctrl+V in one step.',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'rdp_batch',
+    method: 'batch',
+    description:
+      'Run several RDP actions in one call, in order, avoiding a model round-trip per action. ' +
+      'The timeout is a total budget for the whole batch. If a step fails, the call returns ok=false with ' +
+      'failedIndex plus the results of every step that already ran (those actions DID happen on the remote desktop). ' +
+      'Nested rdp_batch / rdp_wait_for steps are not allowed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              tool: { type: 'string', description: 'Tool name or method, e.g. rdp_click or click.' },
+              params: { type: 'object' },
+            },
+            required: ['tool'],
+            additionalProperties: false,
+          },
+        },
+        stopOnError: { type: 'boolean', description: 'Stop at the first failing step. Default true. Set false to continue past step failures.' },
+      },
+      required: ['steps'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+    timeoutMs: 60000,
+  },
+  {
+    name: 'rdp_wait_for',
+    method: 'wait_for',
+    description:
+      'Poll screenshots until the remote desktop stops changing, and return the stable screenshot. ' +
+      'Prefer this over a fixed rdp_wait + rdp_screenshot when waiting for a page to load. ' +
+      'If the screen keeps changing (animation, video) the call returns the last frame with stable=false and a reason; ' +
+      'treat that as "loaded but animated" rather than retrying forever.',
+    parameters: {
+      type: 'object',
+      properties: {
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 30000, description: 'Total poll budget. Default 8000.' },
+        intervalMs: { type: 'integer', minimum: 100, maximum: 2000, description: 'Default 400.' },
+        stableFrames: { type: 'integer', minimum: 1, maximum: 5, description: 'Default 2.' },
+        screenshotParams: {
+          type: 'object',
+          description: 'Optional quality/region forwarded to rdp_screenshot for each poll.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: readonly,
+    timeoutMs: 45000,
+  },
+];
+
+/** 会在浏览器端执行的原子方法（RdpControlService 直接转发） */
+export const RDP_PRIMITIVE_METHODS: RdpMethod[] = [
+  'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'upload', 'wait',
+];
+
+export const RDP_METHODS: RdpMethod[] = RDP_TOOLS.map((tool) => tool.method);
+
+/** 接受 `rdp_screenshot` 和 `screenshot` 两种写法，其它一律拒绝。 */
+export function normalizeRdpMethod(input: unknown): RdpMethod | undefined {
+  if (typeof input !== 'string') return undefined;
+  let value = input.trim();
+  if (value.startsWith('rdp_')) value = value.slice(4);
+  return (RDP_METHODS as string[]).includes(value) ? (value as RdpMethod) : undefined;
+}
+
+export function isRdpToolName(input: unknown): boolean {
+  return typeof input === 'string' && input.startsWith('rdp_') && !!normalizeRdpMethod(input);
+}
+
+export function rdpMethodAllowed(method: RdpMethod): boolean {
+  return RDP_PRIMITIVE_METHODS.includes(method);
+}
+
+export function rdpTimeoutMs(method: RdpMethod): number {
+  return RDP_TOOLS.find((tool) => tool.method === method)?.timeoutMs || 15000;
+}
+
+export function supportedMethodsText(): string {
+  return RDP_TOOLS.map((tool) => tool.name).join(', ');
+}
+
+/**
+ * 从 RDP 调用结果里收集所有截图 data URI（顶层 + batch 步骤），并返回去掉 data URI 的副本。
+ * MCP 路径与内置 Agent 路径共用：MCP 把图落盘成 image content，Agent 把图挂到下一轮消息。
+ */
+export function collectRdpImages(result: any): { images: string[]; stripped: any } {
+  const images: string[] = [];
+  if (!result || typeof result !== 'object') return { images, stripped: result };
+  const isImage = (v: unknown): v is string => typeof v === 'string' && v.startsWith('data:image/');
+  const omitImage = (obj: any) => {
+    const { image, ...rest } = obj;
+    return rest;
+  };
+  let stripped = result;
+  if (isImage(result.image)) {
+    images.push(result.image);
+    stripped = omitImage(stripped);
+  }
+  if (Array.isArray(result.results)) {
+    stripped = {
+      ...stripped,
+      results: result.results.map((step: any) => {
+        if (!step?.result || !isImage(step.result.image)) return step;
+        images.push(step.result.image);
+        return { ...step, result: omitImage(step.result) };
+      }),
+    };
+  }
+  return { images, stripped };
+}
+
+/** 面向模型的工具结果摘要：MCP 与内置 Agent 文本一致，避免两条路径的行为出现差异。 */
+export function summarizeRdpResult(method: RdpMethod, result: any, imageNote?: string): string {
+  const note = imageNote ?? '';
+  if (method === 'screenshot' || method === 'wait_for') {
+    const size = result?.width && result?.height ? `${result.width}x${result.height}` : '?';
+    let flag = '';
+    if (method === 'wait_for') {
+      flag = result?.stable === false
+        ? ` (not stable: ${result?.reason || 'screen kept changing'}; ${result?.frames || 0} frames in ${result?.elapsedMs || 0}ms — treat as loaded-but-animated, do not retry forever)`
+        : ` (stable after ${result?.frames || 0} frames, ${result?.elapsedMs || 0}ms)`;
+    }
+    const region = result?.width && result?.height && (result as any).region
+      ? ` region=${JSON.stringify((result as any).region)}; coordinates in this image are relative to the region origin`
+      : '';
+    return `Screenshot captured: ${size}${flag}${region}.${note}`;
+  }
+  if (method === 'batch') {
+    const steps: any[] = Array.isArray(result?.results) ? result.results : [];
+    const errorText = String(result?.error || '');
+    const head = result?.ok === false
+      ? (errorText.startsWith('rdp_batch')
+          ? errorText
+          : `rdp_batch FAILED at step ${Number(result?.failedIndex) + 1} (${result?.failedMethod || '?'}): ${errorText}`) +
+        (result?.aborted ? ' [aborted: cancelled / budget exhausted / desktop disconnected]' : ' [stopOnError]') +
+        '\nSteps before the failure DID run on the remote desktop; check results before retrying.'
+      : `rdp_batch completed ${steps.length} step(s).`;
+    const lines = steps.map((step: any) =>
+      `  [${step.index}] ${step.method}: ${step.ok ? 'ok' : `FAILED ${step.error || ''}`}`
+    );
+    return [head, ...lines].join('\n') + (note ? `\n${note}` : '');
+  }
+  return JSON.stringify(collectRdpImages(result).stripped, null, 2);
+}

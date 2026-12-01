@@ -11,9 +11,12 @@ import {
 } from '@cicctencent/agent-core';
 import type {
   LLMProvider, AgentEvent as CoreAgentEvent,
-  Message, ToolContext, ToolDefinition,
+  Message, ContentPart, ToolContext, ToolDefinition,
 } from '@cicctencent/agent-core';
 import { extractTextFromContent } from '@cicctencent/agent-core';
+import { RDP_TOOLS, rdpTimeoutMs, collectRdpImages, summarizeRdpResult, normalizeRdpMethod } from '../rdp-tools';
+import type { RdpMethod } from '../rdp-tools';
+import { BatchFailure } from './rdp-control.service';
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
@@ -95,6 +98,14 @@ interface ISkillService {
   getSkill(id: string): { name: string; content: string } | undefined;
 }
 
+/** RDP 桌面控制通道：浏览器里的 WASM 会话通过主 WS / IPC 注册后由这里下发工具调用 */
+interface IRdpControl {
+  call<T = any>(sessionId: string, method: string, params?: Record<string, any>, timeoutMs?: number): Promise<T>;
+  isAlive(sessionId: string): boolean;
+  cancel(sessionId: string): void;
+  getClient?(sessionId: string): { host?: string; username?: string; name?: string } | undefined;
+}
+
 // ========== Agent System Prompt ==========
 
 const AGENT_SYSTEM_PROMPT = `You are a powerful AI terminal Agent that can directly operate the user's terminal Shell.
@@ -169,6 +180,19 @@ Response format (important):
 
 **Language rule (CRITICAL)**: Always respond in the SAME language as the user's message. If the user writes in Chinese, respond in Chinese. If the user writes in English, respond in English. Match the user's language exactly.`;
 
+const RDP_AGENT_PROMPT = `You are also connected to a live Windows remote desktop (RDP). You can see the screen through rdp_screenshot and operate it with rdp_click / rdp_type / rdp_key / rdp_scroll / rdp_clipboard / rdp_upload.
+
+Desktop working rules:
+1. Always call rdp_screenshot first to understand the current screen before acting.
+2. Coordinates are pixels in the desktop coordinate system reported by rdp_screenshot. Click only on elements you can identify in the screenshot. If you used the region parameter, coordinates are relative to that crop.
+3. After each action, call rdp_wait_for (screen-stability wait that returns the screenshot) instead of a fixed rdp_wait + rdp_screenshot. If it returns stable=false, the screen is loaded but animating — do not keep retrying.
+4. To open a web page use rdp_open_url (one call: clipboard + Ctrl+L + paste + Enter). Never type URLs character by character.
+5. For long text, scripts or non-ASCII input use rdp_paste (clipboard + Ctrl+V). Use rdp_type only for short ASCII text and rdp_key for Enter / Escape / Tab / shortcuts.
+6. For multi-step GUI flows (click, type, press Enter, wait) use rdp_batch so the steps run without a model round-trip each. If it returns ok=false, read failedIndex and results: steps before failedIndex already happened on the remote desktop — do not blindly rerun the whole batch.
+7. Use rdp_screenshot's region parameter to zoom into small text (e.g. tickers, table cells) instead of reading a full-screen image.
+8. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
+9. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.`;
+
 
 // ============================================================
 // AIService — 底层 AI 能力委托给 @cicctencent/agent-core
@@ -195,10 +219,17 @@ export class AIService {
   private sshService?: ISSHService;
   private skillService?: ISkillService;
   private auditService?: AuditService;
+  private rdpControl?: IRdpControl;
+  /** RDP AI 会话 -> 用户显式绑定的终端会话（混合模式） */
+  private aiShellSessions = new Map<string, string>();
+  /** 工具执行后待附加到下一轮 LLM 输入的截图队列（sessionId -> data URI 列表；batch 可能产生多张） */
+  private pendingRdpImages = new Map<string, string[]>();
+  /** 单轮最多附加的截图数，避免 rdp_batch 把上下文撑爆 */
+  private readonly MAX_PENDING_RDP_IMAGES = 4;
   private readonly MAX_MESSAGES = 50;
   private readonly MAX_AGENT_ITERATIONS = 15;
 
-  constructor(sshService?: ISSHService, skillService?: ISkillService, auditService?: AuditService) {
+  constructor(sshService?: ISSHService, skillService?: ISkillService, auditService?: AuditService, rdpControl?: IRdpControl) {
     this.configDir = getDataDir();
     this.configPath = getDataPath('ai-config.json');
     this.historyDir = getDataPath('ai-history');
@@ -207,6 +238,7 @@ export class AIService {
     this.sshService = sshService;
     this.skillService = skillService;
     this.auditService = auditService;
+    this.rdpControl = rdpControl;
 
     // 初始化 agent-core 组件
     this.toolRegistry = new ToolRegistry();
@@ -222,6 +254,31 @@ export class AIService {
     try { if (!fs.existsSync(this.historyDir)) fs.mkdirSync(this.historyDir, { recursive: true }); } catch (_) { /* ignore */ }
     ensureDir(this.messagesDir);
     this.registerBuiltinTools();
+    this.registerRdpTools();
+  }
+
+  // ========== 混合模式：RDP 会话绑定终端 shell ==========
+
+  /** 把某个 AI 会话（通常是 RDP 页）绑定到用户指定的已连接终端。传 null 解绑。 */
+  bindShellSession(aiSessionId: string, shellSessionId: string | null): boolean {
+    const id = String(aiSessionId || '').trim();
+    if (!id) return false;
+    if (!shellSessionId) {
+      this.aiShellSessions.delete(id);
+      return true;
+    }
+    const sid = String(shellSessionId).trim();
+    if (!sid || !this.sshService?.getSession(sid)) return false;
+    this.aiShellSessions.set(id, sid);
+    return true;
+  }
+
+  getBoundShellSession(aiSessionId: string): string | null {
+    return this.aiShellSessions.get(String(aiSessionId || '')) || null;
+  }
+
+  private resolveShellSession(aiSessionId: string): string {
+    return this.aiShellSessions.get(aiSessionId) || aiSessionId;
   }
 
   // ========== LLM Provider & Engine 懒初始化 ==========
@@ -265,10 +322,41 @@ export class AIService {
   }
 
   private buildHooks(): import('@cicctencent/agent-core').Hook[] {
-    if (!this.auditService) return [];
+    const hooks: import('@cicctencent/agent-core').Hook[] = [];
+
+    // 工具执行后拍到的截图不能通过字符串型 tool result 传给视觉模型，
+    // 因此在 LLM 调用前把它作为 ImagePart 附加到最近一条 tool 消息上。
+    hooks.push({
+      name: 'rdp-attach-screenshot',
+      event: 'before_prompt_build',
+      handler: async (ctx) => {
+        const images = this.pendingRdpImages.get(ctx.sessionId);
+        if (!images || !images.length || !ctx.messages) return;
+        this.pendingRdpImages.delete(ctx.sessionId);
+        const imageParts: ContentPart[] = images.map((image) => ({
+          type: 'image',
+          source: image,
+          mimeType: image.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+        }));
+        const lastTool = [...ctx.messages].reverse().find(m => m.role === 'tool');
+        if (lastTool) {
+          const parts: ContentPart[] = Array.isArray(lastTool.content)
+            ? lastTool.content
+            : [{ type: 'text', text: typeof lastTool.content === 'string' ? lastTool.content : '' }];
+          lastTool.content = [...parts, ...imageParts];
+        } else {
+          ctx.messages.push({
+            role: 'user',
+            content: [{ type: 'text', text: '[RDP screenshot] Current remote desktop:' }, ...imageParts],
+          });
+        }
+      },
+    });
+
+    if (!this.auditService) return hooks;
     const auditService = this.auditService;
     const sshService = this.sshService;
-    return [{
+    hooks.push({
       name: 'audit-tool-call',
       event: 'after_tool' as const,
       handler: async (ctx) => {
@@ -278,7 +366,8 @@ export class AIService {
             : JSON.stringify(ctx.args);
           const auditEntry = auditService.log({
             sessionId: ctx.sessionId,
-            sessionName: sshService?.getSession(ctx.sessionId)?.name,
+            sessionName: sshService?.getSession(ctx.sessionId)?.name
+              || (this.rdpControl?.isAlive(ctx.sessionId) ? `RDP: ${ctx.sessionId}` : undefined),
             connectionId: sshService?.getSession(ctx.sessionId)?.connectionId,
             userMessage: '',
             tool: ctx.tool || '',
@@ -289,7 +378,8 @@ export class AIService {
           });
         } catch { /* 审计失败不影响主流程 */ }
       },
-    }];
+    });
+    return hooks;
   }
 
   // ========== 配置管理 ==========
@@ -472,12 +562,64 @@ export class AIService {
     });
   }
 
+  /** 注册 RDP 桌面操作工具。工具本体在浏览器 rdp-tab.vue 执行，这里只做转发。 */
+  private registerRdpTools(): void {
+    // 与 MCP stdio 入口共用同一份定义，避免 name -> method 映射再次漂移。
+    for (const tool of RDP_TOOLS) {
+      this.registerTool(tool.name, {
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+        },
+      }, async (args: Record<string, unknown>, sessionId: string) =>
+        this.rdpToolCall(sessionId, tool.method, args, rdpTimeoutMs(tool.method)));
+    }
+  }
+
+  private async rdpToolCall(sessionId: string, method: string, args: Record<string, unknown>, timeoutMs: number): Promise<string> {
+    if (!this.rdpControl || !this.rdpControl.isAlive(sessionId)) {
+      return 'Error: remote desktop is not connected or has no AI control channel.';
+    }
+    try {
+      const result: any = await this.rdpControl.call(sessionId, method, args, timeoutMs);
+      // 与 MCP 路径一致：先收集所有截图（含 batch 步骤里的多张），文本里只留摘要
+      const { images, stripped } = collectRdpImages(result);
+      if (images.length) {
+        const queue = this.pendingRdpImages.get(sessionId) || [];
+        const merged = [...queue, ...images].slice(-this.MAX_PENDING_RDP_IMAGES);
+        this.pendingRdpImages.set(sessionId, merged);
+      }
+      const imageNote = images.length ? ` ${images.length} image(s) attached to your next turn.` : '';
+      const normalized = normalizeRdpMethod(method) || method;
+      if (result?.ok === false && normalized === 'batch') {
+        // batch 中途失败是业务结果，摘要里已带 failedIndex 与已执行步骤
+        return summarizeRdpResult('batch', stripped, imageNote);
+      }
+      return summarizeRdpResult(normalized as RdpMethod, stripped, imageNote);
+    } catch (error: any) {
+      // rdp_batch 中途失败：与 MCP 路径（McpBridgeService.rdp 把 BatchFailure 转成 ok=false 结果）同形
+      if (error instanceof BatchFailure) {
+        return summarizeRdpResult('batch', {
+          ok: false,
+          failedIndex: error.failedIndex,
+          failedMethod: error.results[error.failedIndex]?.method,
+          error: error.message,
+          aborted: !error.stepFailure,
+          results: error.results,
+        });
+      }
+      return `RDP tool failed: ${error?.message || error}`;
+    }
+  }
+
   // ========== 命令安全检查 ==========
 
   private async isWindowsSession(sessionId: string): Promise<boolean> {
     if (!this.sshService) return false;
     try {
-      const ctx = await this.sshService.getSystemContext(sessionId);
+      const ctx = await this.sshService.getSystemContext(this.resolveShellSession(sessionId));
       return /OS:.*Windows|Shell:.*PowerShell|Shell:.*pwsh/i.test(ctx);
     } catch { return false; }
   }
@@ -521,10 +663,15 @@ export class AIService {
 
   private async executeCommand(command: string, sessionId: string, timeout: number): Promise<string> {
     if (!this.sshService) return 'Error: SSH service not available';
-    const session = this.sshService.getSession(sessionId);
-    if (!session) return `Error: Session ${sessionId} not found`;
+    const shellSid = this.resolveShellSession(sessionId);
+    const session = this.sshService.getSession(shellSid);
+    if (!session) {
+      return this.aiShellSessions.has(sessionId)
+        ? `Error: bound shell session ${shellSid} is no longer connected`
+        : `Error: Session ${shellSid} not found`;
+    }
 
-    const check = await this.sanitizeCommand(command, sessionId);
+    const check = await this.sanitizeCommand(command, shellSid);
     if (!check.safe) return check.reason!;
     const actualCommand = check.rewritten || command;
     if (check.rewritten) console.log(`[AIService] Safety: rewrote "${command}" -> "${actualCommand}"`);
@@ -534,10 +681,10 @@ export class AIService {
       // 避免慢命令的输出被窗口截断、只拿到尾部。
       // 空闲即停采集；maxMs 取「用户 timeout 与 8s 下限」的较大值：
       // 既尊重工具传入的超时，又保证长命令有足够时间、短命令不空等。
-      const outputPromise = this.sshService.captureOutputIdle(sessionId, 700, Math.max(timeout || 2000, 8000));
+      const outputPromise = this.sshService.captureOutputIdle(shellSid, 700, Math.max(timeout || 2000, 8000));
       // 必须用 '\r'（回车）结尾，而非 '\n'：伪终端的主设备侧需要 CR 才表示「按下回车」，
       // 服务内部所有探测命令（getSystemContext / probeCwdViaShell）都使用 '\r' 且能正常取到输出。
-      this.sshService.writeData(sessionId, actualCommand + '\r');
+      this.sshService.writeData(shellSid, actualCommand + '\r');
       const output = await outputPromise;
 
       const lines = output.split('\n');
@@ -557,13 +704,14 @@ export class AIService {
 
   private async readTerminal(sessionId: string): Promise<string> {
     if (!this.sshService) return 'Error: SSH service not available';
+    const shellSid = this.resolveShellSession(sessionId);
     try {
       // 优先读取会话累积输出缓冲（当前屏幕内容），空闲终端也能拿到结果，
       // 不再依赖「调用后新到达」的采集窗口，避免一直捕不到输出。
-      const buf = this.sshService.getOutputBuffer(sessionId, 200);
+      const buf = this.sshService.getOutputBuffer(shellSid, 200);
       if (buf && buf.trim()) return buf;
       // 兜底：缓冲为空时，尝试采集调用后新到达的输出（空闲即停，最长 3s）
-      const output = await this.sshService.captureOutputIdle(sessionId, 500, 3000);
+      const output = await this.sshService.captureOutputIdle(shellSid, 500, 3000);
       if (!output.trim()) return '(No terminal output)';
       return output.split('\n').slice(-200).join('\n');
     } catch (error: any) {
@@ -578,22 +726,57 @@ export class AIService {
    * 使无论引擎使用 fshell 自有工具还是 agent-core 内置工具，都能正确执行命令与读取终端。
    */
   private buildShellExecutor(sessionId: string) {
+    const shellSid = this.resolveShellSession(sessionId);
     return {
       exec: async (command: string, timeoutMs?: number) =>
-        this.executeCommand(command, sessionId, timeoutMs || 2000),
+        this.executeCommand(command, shellSid, timeoutMs || 2000),
       write: (data: string) => {
-        this.sshService?.writeData(sessionId, data);
+        this.sshService?.writeData(shellSid, data);
       },
-      read: async (_lines?: number) => this.readTerminal(sessionId),
+      read: async (_lines?: number) => this.readTerminal(shellSid),
     };
   }
 
   // ========== 系统环境上下文 ==========
 
-  private async getSessionContext(sessionId: string): Promise<string> {
+  /**
+   * 获取 AI 会话的目标环境信息。
+   * RDP 会话的 sessionId 是虚拟 ID（rdp-<tabId>），服务端没有对应 shell；
+   * 此时优先使用用户显式绑定的 shell 会话环境，否则只描述 RDP 连接本身，
+   * 绝不把服务端本机环境误当成远程桌面的环境。
+   */
+  async getSystemContext(sessionId: string): Promise<string> {
     if (!this.sshService) return '';
-    try { return await this.sshService.getSystemContext(sessionId); }
-    catch (error) { console.warn('[AIService] Failed to get system context:', error); return ''; }
+    const shellSid = this.resolveShellSession(sessionId);
+    const hasBoundShell = this.aiShellSessions.has(sessionId);
+
+    if (hasBoundShell || this.sshService.getSession(shellSid) || !String(sessionId).startsWith('rdp-')) {
+      try {
+        const ctx = await this.sshService.getSystemContext(shellSid);
+        if (!ctx) return '';
+        // 绑定 shell 可能开在本机或跳板机上，不能让它看起来像远程桌面的环境
+        return hasBoundShell
+          ? `Bound shell environment (shell commands run here; this host may differ from the RDP desktop):\n${ctx}`
+          : ctx;
+      } catch (error) {
+        console.warn('[AIService] Failed to get system context:', error);
+        return '';
+      }
+    }
+
+    // 未绑定 shell 的 RDP 会话：只陈述已知的桌面连接信息
+    const client = this.rdpControl?.getClient?.(sessionId);
+    const lines = ['Remote desktop session (RDP) info:'];
+    if (client?.name) lines.push(`- Name: ${client.name}`);
+    if (client?.host) lines.push(`- Host: ${client.host}`);
+    if (client?.username) lines.push(`- Username: ${client.username}`);
+    lines.push('- Remote OS/environment: unknown (no shell session bound to this desktop).');
+    lines.push('- Inspect the desktop with rdp_screenshot / GUI tools; do not assume the local machine OS or installed tools apply here.');
+    return lines.join('\n');
+  }
+
+  private async getSessionContext(sessionId: string): Promise<string> {
+    return this.getSystemContext(sessionId);
   }
 
   // ========== Core → App 事件映射 ==========
@@ -619,12 +802,16 @@ export class AIService {
     eventCallback: AgentEventCallback,
     skillId?: string,
     locale?: string,
+    images?: string[],
   ): Promise<void> {
     const engine = this.getEngine();
     if (!engine) {
       eventCallback({ type: 'error', error: 'API Key not configured. Please set it in AI settings.' });
       return;
     }
+
+    // 新一轮对话不继承上一轮未消费的截图
+    this.pendingRdpImages.delete(sessionId);
 
     // 构建 system prompt 覆盖片段
     let systemPromptOverride = '';
@@ -637,6 +824,15 @@ export class AIService {
     const sysContext = await this.getSessionContext(sessionId);
     if (sysContext && sysContext !== 'Failed to collect system info') {
       systemPromptOverride += `\n\n${sysContext}`;
+    }
+    if (this.rdpControl?.isAlive(sessionId)) {
+      systemPromptOverride += `\n\n${RDP_AGENT_PROMPT}`;
+      const boundShell = this.aiShellSessions.get(sessionId);
+      if (boundShell) {
+        systemPromptOverride += `\n\n[A bound shell session is available: ${boundShell}. Use execute_command / read_terminal for shell work, and rdp_screenshot to visually verify GUI results.]`;
+      } else {
+        systemPromptOverride += `\n\n[No shell session is bound to this desktop. If shell tools fail, ask the user to bind one in the RDP AI panel.]`;
+      }
     }
 
     if (skillId && this.skillService) {
@@ -660,9 +856,22 @@ export class AIService {
       // 注入 shell 执行器：新版 agent-core 的内置 execute_command/read_terminal 走
       // ctx.shell.exec/read，不注入则落到 noop shell（捕不到任何输出）。
       const shellExecutor = this.buildShellExecutor(sessionId);
+      const validImages = (Array.isArray(images) ? images : [])
+        .filter((src): src is string => typeof src === 'string' && src.startsWith('data:image/'))
+        .slice(0, 3);
+      const messageContent: string | ContentPart[] = validImages.length
+        ? [
+            { type: 'text', text: userMessage },
+            ...validImages.map((source): ContentPart => ({
+              type: 'image',
+              source,
+              mimeType: source.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+            })),
+          ]
+        : userMessage;
       const eventStream = engine.run({
         sessionId,
-        message: userMessage,
+        message: messageContent,
         context: context
           ? { sessionId, terminalOutput: context, custom: { shell: shellExecutor } }
           : { sessionId, custom: { shell: shellExecutor } },
@@ -689,6 +898,8 @@ export class AIService {
 
   stopAgent(sessionId: string): boolean {
     const ctrl = this.abortControllers.get(sessionId);
+    this.pendingRdpImages.delete(sessionId);
+    this.rdpControl?.cancel(sessionId);
     if (ctrl) {
       ctrl.abort();
       this.engine?.abort(sessionId);
@@ -788,7 +999,16 @@ export class AIService {
       ensureDir(this.messagesDir);
       const safe = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
       const filePath = path.join(this.messagesDir, `${safe}.json`);
-      fs.writeFileSync(filePath, JSON.stringify({ sessionId, updatedAt: Date.now(), messages }, null, 2), 'utf-8');
+      // 截图只在当次推理中使用，不把 base64 图片写进历史文件
+      const persisted = messages.map((m): Message => {
+        if (!Array.isArray(m.content)) return m;
+        return {
+          ...m,
+          content: m.content.map((part): ContentPart =>
+            part.type === 'image' ? { type: 'text', text: '[image]' } : part),
+        };
+      });
+      fs.writeFileSync(filePath, JSON.stringify({ sessionId, updatedAt: Date.now(), messages: persisted }, null, 2), 'utf-8');
     } catch { /* 静默失败 */ }
   }
 

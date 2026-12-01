@@ -15,6 +15,12 @@
       <button class="rdp-btn" :title="t('rdp.reconnect')" @click="reconnect">
         <i class="bi bi-arrow-clockwise"></i>
       </button>
+      <button v-if="status === 'connected'" class="rdp-btn" :class="{ active: showAIChat }" title="AI 操作桌面" @click="showAIChat = !showAIChat">
+        <i class="bi bi-robot"></i>
+      </button>
+      <button v-if="chatAvailable && status === 'connected'" class="rdp-btn" title="添加到 AI 对话" @click="handleAddToChat">
+        <i class="bi bi-chat-square-text"></i>
+      </button>
       <button class="rdp-btn" :title="isFullscreen ? t('rdp.exitFullscreen') : t('rdp.fullscreen')" @click="toggleFullscreen">
         <i class="bi" :class="isFullscreen ? 'bi-fullscreen-exit' : 'bi-fullscreen'"></i>
       </button>
@@ -23,8 +29,36 @@
            Cmd/Ctrl+V 时临时聚焦它，拿到文件后再转回 canvas。 -->
       <textarea ref="pasteSinkRef" class="rdp-paste-sink" tabindex="-1" aria-hidden="true"></textarea>
     </div>
-    <div class="rdp-viewport" ref="viewportEl">
-      <canvas ref="canvasEl" class="rdp-canvas" tabindex="0"></canvas>
+    <div class="rdp-body">
+      <div class="rdp-viewport" ref="viewportEl">
+        <canvas ref="canvasEl" class="rdp-canvas" tabindex="0"></canvas>
+      </div>
+      <div v-show="showAIChat" class="rdp-ai-wrapper">
+        <div class="rdp-ai-shell-bar">
+          <span class="rdp-ai-shell-label">Shell</span>
+          <select v-model="boundShell" @change="onShellBindChange" :disabled="shellLoading">
+            <option value="">不绑定</option>
+            <option v-for="s in shellSessions" :key="s.sessionId" :value="s.sessionId">
+              {{ s.name || s.sessionId }}
+            </option>
+          </select>
+          <button class="rdp-btn" title="刷新终端会话" @click="loadShellSessions">↻</button>
+        </div>
+        <div class="rdp-ai-chat">
+          <AIChat
+            ref="aiChatRef"
+            :sessionId="aiSessionId"
+            :sessionName="connection?.name || '远程桌面'"
+            :connectionId="connection?.id"
+            :isOpen="showAIChat"
+            :getRdpContext="getRdpContext"
+            @close="showAIChat = false"
+            @ws-send="handleAISend"
+            @terminal-command="handleAIChatCommand"
+            @open-settings="$emit('open-ai-settings')"
+          />
+        </div>
+      </div>
     </div>
     <div v-if="status === 'connecting'" class="rdp-overlay">
       <div class="spinner-border spinner-border-sm me-2"></div>{{ t('rdp.connecting') }}
@@ -57,6 +91,14 @@ import initWasm, {
 import type { Session } from 'ironrdp-wasm';
 import { scancodeFor, isMacClient } from '@/utils/rdp-wasm-input';
 import { useRdpFileTransfer } from '@/utils/useRdpFileTransfer';
+import AIChat from '@/components/ai-chat/index.vue';
+import { getSessions } from '@/service/terminal';
+import { bindAIShell, getAIBoundShell } from '@/service/ai';
+import {
+  attachTerminalToChat,
+  initChatContextBridge,
+  onChatContextAvailability,
+} from '@/utils/vscode-mcp';
 import { connectWithTunnelCapture } from '@/utils/rdp-ws-capture';
 import { readClipboard, writeClipboard } from '@/utils/vscode-clipboard';
 import { isVscodeThemeHost } from '@/utils/vscode-theme';
@@ -70,6 +112,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'status-change', status: 'connecting' | 'connected' | 'disconnected' | 'error' | 'reconnecting', sessionId?: string): void;
+  (e: 'open-ai-settings'): void;
 }>();
 
 const { t } = useI18n();
@@ -77,6 +120,13 @@ const { t } = useI18n();
 const rootEl = ref<HTMLElement | null>(null);
 const viewportEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
+const aiChatRef = ref<any>(null);
+const showAIChat = ref(false);
+const aiSessionId = computed(() => `rdp-${props.tabId}`);
+const shellSessions = ref<any[]>([]);
+const boundShell = ref('');
+const shellLoading = ref(false);
+const chatAvailable = ref(false);
 const pasteSinkRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const status = ref<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting');
@@ -105,6 +155,7 @@ let disposed = false;
 let startSeq = 0;
 let domListeners: Array<{ target: EventTarget; type: string; handler: EventListener; options?: any }> = [];
 let resizeObserver: ResizeObserver | null = null;
+let chatCapabilityUnsub: (() => void) | null = null;
 
 // 本地剪贴板文本缓存：在 copy 事件与点击远程画布时提前刷新。
 // Ctrl+V 时必须「同步」把内容推入 RDP 事件队列再发 V 键——若等异步读取完成
@@ -291,6 +342,349 @@ function setStatus(s: typeof status.value, err?: string) {
 
 function applyInput(tx: InputTransaction) {
   try { session?.applyInputs(tx); } catch { /* ignore transient input errors */ }
+}
+
+// ===== AI 控制通道：与主终端共用 /ws/terminal（Electron 生产走 IPC） =====
+let aiWs: any = null;
+let aiIPCActive = false;
+let aiReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let controlCancelled = false;
+
+function sendAIMessage(msg: any) {
+  if (!aiWs || aiWs.readyState !== 1) return false;
+  try {
+    if (aiIPCActive) (window as any).electronAPI.terminalIPC.send(msg);
+    else aiWs.send(JSON.stringify(msg));
+    return true;
+  } catch { return false; }
+}
+
+function handleAISend(msg: any) {
+  sendAIMessage(msg);
+}
+
+function connectAIChannel() {
+  if (aiWs && aiWs.readyState === 1) return;
+  if (isElectronIPC()) {
+    const ipc = (window as any).electronAPI.terminalIPC;
+    aiIPCActive = true;
+    aiWs = { readyState: 1 } as any;
+    const remove = ipc.onMessage((msg: any) => handleAIChannelMessage(msg));
+    (aiWs as any).dispose = remove;
+    registerRdpControl();
+    return;
+  }
+  aiIPCActive = false;
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const token = new URLSearchParams(location.search).get('token');
+  const wsUrl = `${protocol}//${location.host}/ws/terminal${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+  aiWs = new WebSocket(wsUrl);
+  aiWs.onopen = () => registerRdpControl();
+  aiWs.onmessage = (event: MessageEvent) => {
+    let msg: any;
+    try { msg = JSON.parse(String(event.data)); } catch { return; }
+    handleAIChannelMessage(msg);
+  };
+  aiWs.onclose = () => {
+    if (!disposed && status.value === 'connected') {
+      aiReconnectTimer = setTimeout(connectAIChannel, 1500);
+    }
+  };
+  aiWs.onerror = () => { /* onclose 负责重连 */ };
+}
+
+function registerRdpControl() {
+  sendAIMessage({
+    type: 'rdp-control-register',
+    data: {
+      sessionId: aiSessionId.value,
+      connectionId: props.connection?.id,
+      name: props.connection?.name,
+      host: props.connection?.host,
+      username: props.connection?.username,
+    },
+  });
+}
+
+function cleanupAIChannel() {
+  if (aiReconnectTimer) { clearTimeout(aiReconnectTimer); aiReconnectTimer = null; }
+  if (!aiWs) return;
+  try { (aiWs as any).dispose?.(); } catch { /* ignore */ }
+  try { aiWs.close?.(); } catch { /* ignore */ }
+  aiWs = null;
+}
+
+function handleAIChannelMessage(msg: any) {
+  if (!msg) return;
+  switch (msg.type) {
+    case 'rdp-control-call':
+      void executeRdpControl(msg.id, msg.method, msg.params || {});
+      break;
+    case 'rdp-control-cancel':
+      controlCancelled = true;
+      break;
+    case 'ai-agent-event':
+      if (aiChatRef.value && (!msg.sessionId || msg.sessionId === aiSessionId.value)) {
+        aiChatRef.value.handleAgentEvent(msg.event);
+      }
+      break;
+  }
+}
+
+interface ScreenshotRegion { x: number; y: number; width: number; height: number }
+interface ScreenshotFrame { image: string; width: number; height: number }
+
+/**
+ * 抓取当前桌面画面：region 为空时返回整屏（坐标与 canvas 原始像素 1:1），
+ * 否则裁剪出一块（返回的 width/height 是裁剪后尺寸，供调用方换算坐标）。
+ */
+function captureScreenshotFrame(quality?: number, region?: ScreenshotRegion): ScreenshotFrame | undefined {
+  const canvas = canvasEl.value;
+  if (!canvas || !canvas.width || !canvas.height) return undefined;
+  try {
+    const q = Math.min(1, Math.max(0.1, Number(quality) || 0.7));
+    let source: HTMLCanvasElement = canvas;
+    let width = canvas.width;
+    let height = canvas.height;
+    if (region) {
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.round(Number(region.x) || 0)));
+      const y = Math.max(0, Math.min(canvas.height - 1, Math.round(Number(region.y) || 0)));
+      width = Math.max(1, Math.min(canvas.width - x, Math.round(Number(region.width) || canvas.width)));
+      height = Math.max(1, Math.min(canvas.height - y, Math.round(Number(region.height) || canvas.height)));
+      const crop = document.createElement('canvas');
+      crop.width = width;
+      crop.height = height;
+      crop.getContext('2d')?.drawImage(canvas, x, y, width, height, 0, 0, width, height);
+      source = crop;
+    }
+    return { image: source.toDataURL('image/jpeg', q), width, height };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 整屏 JPEG data URI；给 AI 对话上下文 / 首屏快照用（只需要图，不需要尺寸） */
+function captureScreenshot(): string | undefined {
+  return captureScreenshotFrame()?.image;
+}
+
+function getRdpContext(): { text?: string; screenshot?: string } | undefined {
+  if (status.value !== 'connected') return undefined;
+  const conn = props.connection;
+  const canvas = canvasEl.value;
+  return {
+    text: [
+      `Remote desktop: ${conn?.name || ''} (${conn?.host || ''})`,
+      canvas ? `Desktop size: ${canvas.width}x${canvas.height}` : '',
+      `User: ${conn?.username || ''}`,
+    ].filter(Boolean).join('\n'),
+    screenshot: captureScreenshot(),
+  };
+}
+
+/** 把当前 RDP 桌面作为可操作上下文加入外部 AI 编辑器对话 */
+function handleAddToChat() {
+  const conn = props.connection;
+  const ctx = getRdpContext();
+  attachTerminalToChat({
+    sessionId: aiSessionId.value,
+    sessionName: conn?.name || '远程桌面',
+    connectionId: String(conn?.id ?? ''),
+    connectionType: 'rdp',
+    host: conn?.host,
+    username: conn?.username,
+    snapshot: ctx?.text || '',
+    snapshotImage: ctx?.screenshot || '',
+    sessionKind: 'rdp',
+  });
+}
+
+/** 加载当前已连接的终端会话，供 AI 面板选择绑定 */
+async function loadShellSessions() {
+  shellLoading.value = true;
+  try {
+    const [sessions, bound] = await Promise.all([
+      getSessions(),
+      getAIBoundShell(aiSessionId.value).catch(() => ({ shellSessionId: null })),
+    ]);
+    shellSessions.value = Array.isArray(sessions) ? sessions : [];
+    boundShell.value = (bound as any)?.shellSessionId || '';
+  } catch {
+    shellSessions.value = [];
+  } finally {
+    shellLoading.value = false;
+  }
+}
+
+async function onShellBindChange() {
+  try {
+    await bindAIShell(aiSessionId.value, boundShell.value || null);
+  } catch (err: any) {
+    console.warn('[RDP] bind shell failed:', err?.message || err);
+    await loadShellSessions();
+  }
+}
+
+watch(showAIChat, (open) => {
+  if (open) void loadShellSessions();
+});
+
+/** 键盘 code：把字符或快捷键名转换成 scancodeFor 可识别的 KeyboardEvent.code */
+function codeForKey(key: string): string {
+  const k = String(key || '');
+  if (/^[a-zA-Z]$/.test(k)) return `Key${k.toUpperCase()}`;
+  if (/^[0-9]$/.test(k)) return `Digit${k}`;
+  const named: Record<string, string> = {
+    ' ': 'Space', space: 'Space', enter: 'Enter', esc: 'Escape', escape: 'Escape',
+    tab: 'Tab', backspace: 'Backspace', delete: 'Delete', home: 'Home', end: 'End',
+    up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight',
+    win: 'MetaLeft', ctrl: 'ControlLeft', control: 'ControlLeft', alt: 'AltLeft', shift: 'ShiftLeft',
+    '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5',
+    '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+    '_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight',
+    '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '<': 'Comma',
+    '>': 'Period', '?': 'Slash', '~': 'Backquote',
+    '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight',
+    '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma',
+    '.': 'Period', '/': 'Slash', '`': 'Backquote',
+  };
+  return named[k] || named[k.toLowerCase()] || (/^Key|^Digit|^Arrow|^Numpad/.test(k) ? k : k);
+}
+
+function sendKeyEvents(codes: Array<{ code: string; down: boolean }>) {
+  const isMac = isMacClient();
+  for (const item of codes) {
+    const scancode = scancodeFor(item.code, isMac);
+    if (scancode === null) continue;
+    const tx = new InputTransaction();
+    tx.addEvent(item.down ? DeviceEvent.keyPressed(scancode) : DeviceEvent.keyReleased(scancode));
+    applyInput(tx);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(ms, 10000))));
+}
+
+async function executeRdpControl(id: string, method: string, params: any) {
+  controlCancelled = false;
+  const reply = (ok: boolean, result?: any, error?: string) => {
+    sendAIMessage({ type: 'rdp-control-result', id, ok, result, error });
+  };
+  try {
+    if (status.value !== 'connected' || !session) throw new Error('Remote desktop not connected');
+    let result: any;
+    switch (method) {
+      case 'screenshot': {
+        const shot = captureScreenshotFrame(params.quality, params.region);
+        // 裁剪时把实际 region 回传：模型据此把图内坐标换算回桌面坐标
+        const region = params.region && shot
+          ? {
+              x: Math.max(0, Math.round(Number(params.region.x) || 0)),
+              y: Math.max(0, Math.round(Number(params.region.y) || 0)),
+              width: shot.width,
+              height: shot.height,
+            }
+          : undefined;
+        result = { image: shot?.image, width: shot?.width ?? canvasEl.value?.width, height: shot?.height ?? canvasEl.value?.height, ...(region ? { region } : {}) };
+        break;
+      }
+      case 'click': {
+        const buttonMap: Record<string, number> = { left: 0, middle: 1, right: 2 };
+        const button = buttonMap[String(params.button || 'left')] ?? 0;
+        const x = Math.max(0, Math.round(Number(params.x) || 0));
+        const y = Math.max(0, Math.round(Number(params.y) || 0));
+        const clicks = params.doubleClick ? 2 : 1;
+        for (let i = 0; i < clicks && !controlCancelled; i++) {
+          const move = new InputTransaction();
+          move.addEvent(DeviceEvent.mouseMove(x, y));
+          applyInput(move);
+          const down = new InputTransaction();
+          down.addEvent(DeviceEvent.mouseButtonPressed(button));
+          applyInput(down);
+          await sleep(40);
+          const up = new InputTransaction();
+          up.addEvent(DeviceEvent.mouseButtonReleased(button));
+          applyInput(up);
+          if (clicks > 1) await sleep(60);
+        }
+        result = { clicked: true, x, y, button };
+        break;
+      }
+      case 'type': {
+        const text = String(params.text || '');
+        for (const ch of text) {
+          if (controlCancelled) break;
+          const code = codeForKey(ch);
+          const needsShift = /[A-Z]/.test(ch) || '!@#$%^&*()_+{}|:"<>?~'.includes(ch);
+          if (needsShift) sendKeyEvents([{ code: 'ShiftLeft', down: true }]);
+          sendKeyEvents([{ code, down: true }, { code, down: false }]);
+          if (needsShift) sendKeyEvents([{ code: 'ShiftLeft', down: false }]);
+        }
+        if (params.enter) sendKeyEvents([{ code: 'Enter', down: true }, { code: 'Enter', down: false }]);
+        result = { typed: text.length };
+        break;
+      }
+      case 'key': {
+        const mods = Array.isArray(params.modifiers) ? params.modifiers.map((m: string) => String(m).toLowerCase()) : [];
+        const modCodes: Record<string, string> = { ctrl: 'ControlLeft', shift: 'ShiftLeft', alt: 'AltLeft', meta: 'MetaLeft' };
+        const downMods = mods.map((m: string) => modCodes[m]).filter(Boolean);
+        const code = codeForKey(String(params.key || ''));
+        sendKeyEvents(downMods.map((c: string) => ({ code: c, down: true })));
+        sendKeyEvents([{ code, down: true }, { code, down: false }]);
+        sendKeyEvents(downMods.reverse().map((c: string) => ({ code: c, down: false })));
+        result = { key: code, modifiers: mods };
+        break;
+      }
+      case 'scroll': {
+        const dy = Number(params.deltaY) || 0;
+        const dx = Number(params.deltaX) || 0;
+        const tx = new InputTransaction();
+        if (dy !== 0) tx.addEvent(DeviceEvent.wheelRotations(true, dy > 0 ? -1 : 1, 1));
+        if (dx !== 0) tx.addEvent(DeviceEvent.wheelRotations(false, dx > 0 ? -1 : 1, 1));
+        applyInput(tx);
+        result = { scrolled: true };
+        break;
+      }
+      case 'clipboard': {
+        await syncLocalClipboard(String(params.text || ''));
+        result = { clipboardUpdated: true };
+        break;
+      }
+      case 'upload': {
+        const name = String(params.name || 'ai-upload.txt');
+        const raw = String(params.dataBase64 || '');
+        if (!raw) throw new Error('Empty dataBase64');
+        const bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+        fileTransfer.initiateFilesUpload([new File([bytes], name)]);
+        result = { uploadInitiated: true, name };
+        break;
+      }
+      case 'wait':
+        await sleep(Number(params.ms) || 500);
+        result = { waited: true };
+        break;
+      default:
+        throw new Error(`Unknown RDP control method: ${method}`);
+    }
+    reply(true, result);
+  } catch (err: any) {
+    reply(false, undefined, err?.message || String(err));
+  }
+}
+
+/** AIChat 代码块里的「执行」对 RDP 语义化为：写入剪贴板 + 发送 Ctrl+V */
+async function handleAIChatCommand({ command }: { command: string; execute: boolean }) {
+  if (status.value !== 'connected' || !session) return;
+  fileTransfer.setFileCopyMode(false);
+  await syncLocalClipboard(command);
+  sendKeyEvents([
+    { code: 'ControlLeft', down: true },
+    { code: 'KeyV', down: true },
+    { code: 'KeyV', down: false },
+    { code: 'ControlLeft', down: false },
+  ]);
+  canvasEl.value?.focus();
 }
 
 function setupInputs(canvas: HTMLCanvasElement) {
@@ -699,11 +1093,13 @@ function reconnect() {
   cleanup(false);
   // cleanup 会把 disposed 置 true（卸载语义），重连需显式复位后才能进入 start()
   disposed = false;
+  connectAIChannel();
   start();
 }
 
 function cleanup(emitClose = true) {
   disposed = true;
+  cleanupAIChannel();
   // 让仍在飞行的 start() 结果失效，并释放 connecting 锁，重连才能立即发起
   startSeq++;
   connecting = false;
@@ -737,6 +1133,9 @@ onMounted(() => {
   fullscreenKeyHandler = (e) => onFullscreenKey(e);
   document.addEventListener('fullscreenchange', fullscreenChangeHandler);
   document.addEventListener('keydown', fullscreenKeyHandler, true);
+  initChatContextBridge();
+  chatCapabilityUnsub = onChatContextAvailability((cap) => { chatAvailable.value = cap.available; });
+  connectAIChannel();
   if (viewportEl.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => fitDisplay());
     resizeObserver.observe(viewportEl.value);
@@ -745,11 +1144,14 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+  chatCapabilityUnsub?.();
+  chatCapabilityUnsub = null;
   cleanup();
 });
 watch(() => props.connection?.id, () => {
   cleanup(false);
   disposed = false;
+  connectAIChannel();
   start();
 });
 // 切回该 tab 时重新自适应（隐藏期间 viewport 尺寸为 0，fitDisplay 被跳过）
@@ -767,8 +1169,15 @@ watch(() => props.active, (active) => {
 .rdp-status.error { background: #6b2b2b; color: #f0b7b7; }
 .rdp-btn { background: transparent; border: none; color: #ccc; cursor: pointer; padding: 3px 6px; border-radius: 3px; font-size: 13px; }
 .rdp-btn:hover:not(:disabled) { background: #3a3a3a; }
+.rdp-btn.active { background: #3a3a3a; color: #8ab4f8; }
 .rdp-btn:disabled { opacity: 0.4; cursor: default; }
 .rdp-file-input { display: none; }
+.rdp-body { flex: 1; display: flex; min-height: 0; }
+.rdp-ai-wrapper { width: 380px; flex-shrink: 0; border-left: 1px solid #333; overflow: hidden; display: flex; flex-direction: column; }
+.rdp-ai-shell-bar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-bottom: 1px solid #333; background: #252526; font-size: 11px; color: #aaa; flex-shrink: 0; }
+.rdp-ai-shell-label { flex-shrink: 0; }
+.rdp-ai-shell-bar select { flex: 1; min-width: 0; background: #1e1e1e; color: #ccc; border: 1px solid #444; border-radius: 3px; font-size: 11px; padding: 2px 4px; }
+.rdp-ai-chat { flex: 1; min-height: 0; overflow: hidden; }
 /* 隐藏粘贴接收层：必须保持可编辑且不可 display:none（否则无法聚焦/接收 paste） */
 .rdp-paste-sink { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; border: none; padding: 0; resize: none; }
 .rdp-viewport { flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center; background: #000; position: relative; min-height: 0; }

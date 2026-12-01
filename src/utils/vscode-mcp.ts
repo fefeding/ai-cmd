@@ -32,6 +32,10 @@ export interface TerminalChatContextPayload {
   host?: string;
   username?: string;
   snapshot: string;
+  /** RDP 初始画面（JPEG data URI）；扩展宿主落盘后随引用带入路径 */
+  snapshotImage?: string;
+  /** terminal（默认）或 rdp；RDP 桌面会绑定为可操作的 MCP 会话 */
+  sessionKind?: 'terminal' | 'rdp';
 }
 
 type CapabilityListener = (capability: ChatContextCapability) => void;

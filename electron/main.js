@@ -142,6 +142,7 @@ function getServices() {
       rdpService: serverModule.rdpService,
       rdpTunnelService: serverModule.rdpTunnelService,
       connectionService: serverModule.connectionService,
+      rdpControlService: serverModule.rdpControlService,
       aiService: serverModule.aiService,
       monitorService: serverModule.monitorService,
     };
@@ -273,6 +274,22 @@ function setupClipboardIPC() {
 // 跟踪每个窗口的 sessionId 列表（用于窗口关闭时清理）
 const windowSessions = new Map();
 
+// Electron IPC 没有 WebSocket 对象；为每个窗口构造一个稳定的适配器，
+// 让 RdpControlService 可以像在 Web/WS 环境一样按 sessionId 回包。
+const rdpControlAdapters = new WeakMap();
+function getRdpControlAdapter(win, send) {
+  let adapter = rdpControlAdapters.get(win);
+  if (!adapter) {
+    adapter = {
+      readyState: 1,
+      send(raw) { send(JSON.parse(raw)); },
+      on() { /* IPC 通道生命周期由窗口关闭清理负责 */ },
+    };
+    rdpControlAdapters.set(win, adapter);
+  }
+  return adapter;
+}
+
 function setupTerminalIPC() {
   ipcMain.on('terminal:message', async (event, msg) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -290,7 +307,8 @@ function setupTerminalIPC() {
       send({ type: 'error', data: 'Services not available (dev mode - use Vite WebSocket instead)' });
       return;
     }
-    const { sshService, rdpService, aiService, monitorService } = services;
+    const { sshService, rdpService, aiService, monitorService, rdpControlService } = services;
+    const controlAdapter = getRdpControlAdapter(win, send);
 
     try {
       switch (type) {
@@ -415,6 +433,22 @@ function setupTerminalIPC() {
           break;
         }
 
+        case 'rdp-control-register': {
+          try {
+            if (!rdpControlService) throw new Error('RDP control service unavailable');
+            const client = rdpControlService.register(controlAdapter, data || {});
+            send({ type: 'rdp-control-registered', sessionId: client.sessionId });
+          } catch (err) {
+            send({ type: 'error', data: err.message || 'RDP control register failed' });
+          }
+          break;
+        }
+
+        case 'rdp-control-result': {
+          rdpControlService?.handleMessage(controlAdapter, msg);
+          break;
+        }
+
         case 'rdp-create': {
           const { connectionId, width, height } = data || {};
           if (!connectionId) {
@@ -468,14 +502,14 @@ function setupTerminalIPC() {
         }
 
         case 'ai-agent-run': {
-          const { aiSessionId, message, context, skillId, locale } = data || {};
+          const { aiSessionId, message, context, skillId, locale, images } = data || {};
           if (!aiSessionId || !message) {
             send({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params' } });
             return;
           }
           aiService.agentRun(aiSessionId, message, context, (agentEvent) => {
             send({ type: 'ai-agent-event', sessionId: aiSessionId, event: agentEvent });
-          }, skillId, locale).catch((err) => {
+          }, skillId, locale, images).catch((err) => {
             send({ type: 'ai-agent-event', sessionId: aiSessionId, event: { type: 'error', error: err.message } });
           });
           break;
@@ -483,7 +517,10 @@ function setupTerminalIPC() {
 
         case 'ai-agent-stop': {
           const { aiSessionId: stopSid } = data || {};
-          if (stopSid) aiService.stopAgent(stopSid);
+          if (stopSid) {
+            aiService.stopAgent(stopSid);
+            rdpControlService?.cancel(stopSid);
+          }
           break;
         }
 
@@ -517,10 +554,12 @@ function setupMonitorEvents() {
 
 function cleanupWindow(win) {
   const sessions = windowSessions.get(win.id);
-  if (sessions) {
-    const services = getServices();
-    if (services) {
-      sessions.forEach(sid => {
+  const services = getServices();
+  if (services?.rdpControlService) {
+    try { services.rdpControlService.unregisterByWs(rdpControlAdapters.get(win)); } catch { /* ignore */ }
+  }
+  if (sessions && services) {
+    sessions.forEach(sid => {
         try {
           services.monitorService.stopSessionMonitors(sid);
           // 仅关闭连接，不删除元数据（保留 sessions.json 供下次启动恢复）
@@ -528,7 +567,6 @@ function cleanupWindow(win) {
           if (services.rdpService) services.rdpService.closeSession(sid);
         } catch (e) { /* ignore */ }
       });
-    }
     windowSessions.delete(win.id);
   }
 }

@@ -406,6 +406,15 @@ async function openTerminal(
             /* 连接列表读取失败时仍按已有参数打开 */
           }
         }
+        // 上次 RDP 若因 macOS 本地网络权限被拦，后端会在 /health 打标记；
+        // 此时用宿主 Electron 运行时重启后端以继承宿主 app 的授权，再打开面板
+        if (connectionType === 'rdp' && process.platform === 'darwin') {
+          try {
+            await launcher.recoverFromLocalNetworkBlock();
+          } catch {
+            /* 恢复失败不阻断打开，面板内会显示后端的授权指引 */
+          }
+        }
       }
     );
     showTerminalPanel(context, launcher.url, connectionId, name, connectionType);
@@ -893,8 +902,30 @@ function wirePanel(
               .map(([key, value]) => `${key}=${quote(value)}`)
               .join(' ') + ' '
           : '';
+        const isRdp = channel?.kind === 'rdp' || channel?.type === 'rdp';
+        // RDP 首屏截图：扩展宿主落盘后只把路径写进对话上下文，不把 base64 灌进输入框。
+        // 与后端共用 tmpdir/aicmd-rdp-shots（0700 目录 + 0600 文件）：桌面画面可能含敏感信息。
+        let screenshotPath: string | undefined;
+        const snapshotImage = typeof msg.snapshotImage === 'string' ? msg.snapshotImage : '';
+        if (isRdp && snapshotImage.startsWith('data:image/')) {
+          try {
+            const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'session';
+            const dir = path.join(os.tmpdir(), 'aicmd-rdp-shots');
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            screenshotPath = path.join(dir, `aicmd-rdp-attach-${safeId}.jpg`);
+            fs.writeFileSync(
+              screenshotPath,
+              Buffer.from(snapshotImage.replace(/^data:image\/[a-zA-Z]+;base64,/, ''), 'base64'),
+              { mode: 0o600 }
+            );
+          } catch {
+            screenshotPath = undefined;
+          }
+        }
+        const sampleTool = isRdp ? 'rdp_screenshot' : 'session_exec';
+        const sampleArgs = isRdp ? '{}' : '{"command":"uptime"}';
         const bridgeCall = channel
-          ? `${envPrefix}${quote(channel.bridge.command)} ${channel.bridge.args.map(quote).join(' ')} --call session_exec ${quote('{"command":"uptime"}')}`
+          ? `${envPrefix}${quote(channel.bridge.command)} ${channel.bridge.args.map(quote).join(' ')} --call ${sampleTool} ${quote(sampleArgs)}`
           : '';
         const channelInfo = channel
           ? [
@@ -907,48 +938,44 @@ function wirePanel(
             ].join('\n')
           : undefined;
         const toolHint = channel
-          ? t(
-              '[AICmd] 已绑定该终端，通道信息见下方 [channel]/[bridge]/[tools]。优先使用宿主已注册的工具（aicmd_session* 或 session_*）；若当前 Agent 工具列表里没有，直接用 [bridge] 的一次性命令操作该通道，不要改 MCP 配置、也不要手写 HTTP 请求。',
-              '[AICmd] Terminal bound; see [channel]/[bridge]/[tools] below. Prefer registered tools (aicmd_session* or session_*); if none are exposed to this agent, use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
-            )
-          : result.registration === 'clipboard'
+          ? isRdp
             ? t(
-                '[AICmd] 已绑定终端，但 MCP 配置只复制到了剪贴板。请粘贴到 AI 编辑器的 MCP 设置后使用 session_info / session_read / session_exec / session_output / session_interrupt / session_detach。',
-                '[AICmd] Terminal bound, but the MCP config was only copied to the clipboard. Paste it into your AI editor MCP settings, then use session_info / session_read / session_exec / session_output / session_interrupt / session_detach.'
+                '[AICmd] 已绑定远程桌面，通道信息见下方 [channel]/[bridge]/[tools]。优先使用 rdp_screenshot / rdp_click / rdp_key / rdp_clipboard 操作桌面；网址用 rdp_open_url，长文本用 rdp_paste，多步操作用 rdp_batch，等待页面用 rdp_wait_for（真实 GUI 操作，会记入审计日志）。若当前 Agent 工具列表里没有，直接用 [bridge] 的一次性命令。不要改 MCP 配置，也不要手写 HTTP 请求。',
+                '[AICmd] Remote desktop bound; see [channel]/[bridge]/[tools] below. Prefer rdp_screenshot / rdp_click / rdp_key / rdp_clipboard for GUI actions; use rdp_open_url for URLs, rdp_paste for long text, rdp_batch for multi-step flows and rdp_wait_for instead of fixed sleeps (all audited). If none are exposed to this agent, use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
               )
+            : t(
+                '[AICmd] 已绑定该终端，通道信息见下方 [channel]/[bridge]/[tools]。优先使用宿主已注册的工具（aicmd_session* 或 session_*）；若当前 Agent 工具列表里没有，直接用 [bridge] 的一次命令操作该通道，不要改 MCP 配置、也不要手写 HTTP 请求。',
+                '[AICmd] Terminal bound; see [channel]/[bridge]/[tools] below. Prefer registered tools (aicmd_session* or session_*); if none are exposed to this agent, use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
+              )
+          : result.registration === 'clipboard'
+            ? isRdp
+              ? t(
+                  '[AICmd] 已绑定远程桌面，但 MCP 配置只复制到了剪贴板。请粘贴到 AI 编辑器的 MCP 设置后使用 rdp_screenshot / rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload。',
+                  '[AICmd] Remote desktop bound, but the MCP config was only copied to the clipboard. Paste it into your AI editor MCP settings, then use rdp_screenshot / rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload.'
+                )
+              : t(
+                  '[AICmd] 已绑定终端，但 MCP 配置只复制到了剪贴板。请粘贴到 AI 编辑器的 MCP 设置后使用 session_info / session_read / session_exec / session_output / session_interrupt / session_detach。',
+                  '[AICmd] Terminal bound, but the MCP config was only copied to the clipboard. Paste it into your AI editor MCP settings, then use session_info / session_read / session_exec / session_output / session_interrupt / session_detach.'
+                )
             : t(
                 '[AICmd] 终端已绑定，但当前宿主既没有原生 LM 工具能力，也找不到 MCP 入口，命令执行不可用。',
                 '[AICmd] Terminal bound, but this host has neither native LM tools nor an MCP entry; command execution is unavailable.'
               );
-        const attached =
-          (await chatBridge?.attachToChat({
-            sessionId,
-            sessionName: typeof msg.sessionName === 'string' ? msg.sessionName : undefined,
-            connectionId: typeof msg.connectionId === 'string' ? msg.connectionId : undefined,
-            connectionType: typeof msg.connectionType === 'string' ? msg.connectionType : undefined,
-            host: typeof msg.host === 'string' ? msg.host : undefined,
-            username: typeof msg.username === 'string' ? msg.username : undefined,
-            snapshot: typeof msg.snapshot === 'string' ? msg.snapshot : '',
-            toolHint,
-            channelInfo,
-            nativeTools,
-          })) ?? false;
-        const suffix = channel
-          ? t('，通道信息已随引用带入（不写全局 MCP 配置）。', ', channel info attached to the reference (no global MCP config written).')
-          : nativeTools
-            ? t('，AI 可通过已附着的 AICmd 工具操作该终端。', ', the AI can now operate this terminal via the attached AICmd tools.')
-            : result.registration === 'registered'
-              ? t('，AI 已可通过 MCP 工具操作该终端。', ', the AI can now operate this terminal via MCP tools.')
-              : result.registration === 'clipboard'
-                ? t('，MCP 配置已复制到剪贴板（请粘贴到 AI 编辑器的 MCP 设置以启用命令执行）。', ', MCP config copied to the clipboard (paste it into your AI editor MCP settings to enable command execution).')
-                : t('，但未找到 MCP 入口，命令执行未启用。', ', but the MCP entry was not found, so command execution is unavailable.');
-        vscode.window.showInformationMessage(
-          (attached
-            ? nativeTools
-              ? t('终端已作为工具引用加入 AI 对话', 'Terminal added to the AI chat as a tool reference')
-              : t('终端已放入 AI 对话输入框（@Terminal）', 'Terminal added to the AI chat input (@Terminal)')
-            : t('终端已绑定 AI 对话', 'Terminal attached to AI chat')) + suffix
-        );
+        // 上下文已成功插入输入框，无需成功提示；失败路径见下方 catch。
+        await chatBridge?.attachToChat({
+          sessionId,
+          sessionName: typeof msg.sessionName === 'string' ? msg.sessionName : undefined,
+          connectionId: typeof msg.connectionId === 'string' ? msg.connectionId : undefined,
+          connectionType: typeof msg.connectionType === 'string' ? msg.connectionType : undefined,
+          host: typeof msg.host === 'string' ? msg.host : undefined,
+          username: typeof msg.username === 'string' ? msg.username : undefined,
+          snapshot: typeof msg.snapshot === 'string' ? msg.snapshot : '',
+          screenshotPath,
+          sessionKind: msg.sessionKind === 'rdp' ? 'rdp' : 'terminal',
+          toolHint,
+          channelInfo,
+          nativeTools,
+        });
       } catch (e: any) {
         vscode.window.showErrorMessage(
           t('添加到 AI 对话失败：', 'Failed to add terminal to AI chat: ') +

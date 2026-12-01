@@ -139,6 +139,16 @@ code --install-extension aicmd.vsix
 
 在远程 Windows 中复制文件（例如在资源管理器中），然后点击 RDP 工具栏的**下载**（📥）按钮。远程剪贴板包含文件时按钮自动激活；点击后文件保存到本机**下载**目录。
 
+#### RDP 面板中的 AI 对话
+
+点击 RDP 工具栏的 🤖 按钮打开内置 AI 对话；对话头部的 ⚙️ 按钮可打开 AI 设置（插件内已接通）。环境与会话绑定关系如下：
+
+- 面板顶部的 **Shell** 下拉框可绑定已连接的终端会话：绑定后 AI 在该 shell 中执行命令，并展示该 shell 的系统信息；界面会标注它可能与 RDP 桌面不是同一台机器。要查询远程 Windows 的环境，请绑定到该机器的 SSH 会话。
+- 未绑定 shell 时，只展示 RDP 连接信息（名称 / 主机 / 用户名）和“远程环境未知”的提示，**不会**把插件所在机器的 OS / 已安装工具误报为远程桌面环境。
+- 环境信息每次打开对话都会重新采集，不会从历史消息恢复，避免显示过期信息。
+
+**桌面工具**：本对话与在 RDP 面板上通过「添加到 AI 对话」绑定的编辑器对话共用同一套 12 个工具和同样的结果格式。`rdp_screenshot`（可选 `quality`/`region`）、`rdp_click`、`rdp_type`、`rdp_key`、`rdp_scroll`、`rdp_clipboard`、`rdp_upload` 用于观察和输入；`rdp_open_url`、`rdp_paste`、`rdp_batch`、`rdp_wait_for` 是一步式组合工具；`rdp_wait` 为固定等待。截图以图片形式交给模型（MCP image content / 下一轮图片附件），不是 base64 文本。`rdp_batch` 失败会返回 `failedIndex` 和已执行步骤；`rdp_wait_for` 在画面持续动画时返回 `stable=false` 与原因。`rdp_open_url` 在**远程机器上**打开网址。解除绑定后所有工具立即失效。完整工具表见根 README。
+
 ### 管理连接
 
 所有连接管理复用与桌面版 / CLI 相同的后端和存储：
@@ -179,6 +189,14 @@ node "<扩展目录>/dist/mcp.js" --call session_exec '{"command":"uptime"}'
 ```
 
 它只作用于当前绑定的终端，解除绑定后返回 `NO_BINDING`；无需改 MCP 配置，也不要手写 HTTP 请求。
+
+**RDP 桌面**：在 RDP 面板上右键选择「添加到 AI 对话」会绑定桌面而非终端。引用会列出 `rdp_*` 工具，附带首屏截图路径和一次性桥接示例：
+
+```bash
+node "<扩展目录>/dist/mcp.js" --call rdp_screenshot '{}'
+```
+
+工具名在内部会归一化（`rdp_screenshot` → `screenshot`），两种写法都可用。桥接只把截图路径打印为文本，MCP 客户端会收到 image content。RDP 面板内置 AI 对话中同样可以使用这些工具。
 
 - Trae：通过 `workbench.action.chat.icube.open` 把 terminalPayload 附加到 Cascade。
 - 原生 VSCode 1.105+：把已绑定终端作为以连接名命名的单个文件引用加入输入框，没有额外话述、不自动发送；旧版本退回工具引用或文本快照。

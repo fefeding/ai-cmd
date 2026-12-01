@@ -270,6 +270,8 @@ const props = defineProps<{
   connectionId?: string;
   isOpen: boolean;
   getTerminalContext?: () => string;
+  /** RDP 桌面上下文：文本摘要 + 当前截图 data URI */
+  getRdpContext?: () => { text?: string; screenshot?: string } | undefined;
 }>();
 
 const emit = defineEmits<{
@@ -571,7 +573,9 @@ function handleSend() {
 
 /** 启动 Agent 执行（handleSend 与失败重试共用） */
 function runAgent(message: string, skill?: SkillItem | null) {
-  const context = props.getTerminalContext?.() || '';
+  const rdp = props.getRdpContext?.();
+  let context = rdp?.text || props.getTerminalContext?.() || '';
+  const images = rdp?.screenshot ? [rdp.screenshot] : undefined;
 
   isAgentRunning.value = true;
   agentStartTime.value = Date.now();
@@ -583,7 +587,8 @@ function runAgent(message: string, skill?: SkillItem | null) {
     data: {
       aiSessionId: props.sessionId,
       message,
-      context: context.substring(-3000),
+      context: context.slice(-3000),
+      images,
       skillId: skill?.id,
       locale: locale.value,
     },
@@ -657,13 +662,16 @@ function saveDisplayHistory() {
 async function loadDisplayHistory() {
   try {
     const data = await aiService.getDisplayHistory(props.sessionId);
-    if (Array.isArray(data) && data.length > 0) {
-      messages.value = data.map((m: any) => ({
+    // 系统环境信息不随历史恢复：历史里可能保存了过期/错误的信息（例如 RDP 会话误显示本机环境），
+    // 每次打开对话都重新采集，保证展示的是当前目标会话的环境。
+    const history = (Array.isArray(data) ? data : []).filter((m: any) => !m.isSystemInfo);
+    if (history.length > 0) {
+      messages.value = history.map((m: any) => ({
         role: m.role,
         content: m.content,
         skillName: m.skillName,
         skillId: m.skillId,
-        isSystemInfo: m.isSystemInfo,
+        isSystemInfo: false,
         isError: m.isError,
         durationMs: m.durationMs,
         tokens: m.tokens,
@@ -671,10 +679,8 @@ async function loadDisplayHistory() {
         isRunning: false,
       }));
       nextTick(() => scrollToBottom());
-    } else {
-      // 无历史消息时，主动获取系统环境信息并展示
-      await fetchAndShowSystemInfo();
     }
+    await fetchAndShowSystemInfo();
   } catch (e) {
     console.warn('Failed to load display history:', e);
   }
@@ -685,7 +691,7 @@ async function fetchAndShowSystemInfo() {
   try {
     const sysContext = await aiService.getSystemContext(props.sessionId);
     if (sysContext && typeof sysContext === 'string' && sysContext.trim()) {
-      messages.value.push({
+      messages.value.unshift({
         role: 'assistant',
         content: sysContext,
         isSystemInfo: true,

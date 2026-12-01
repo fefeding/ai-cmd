@@ -5,6 +5,7 @@
       :tabId="tabId"
       :connection="connection"
       :active="true"
+      @open-ai-settings="aiSettingsRef?.open()"
     />
     <TerminalTab
       v-else

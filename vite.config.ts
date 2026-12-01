@@ -20,6 +20,7 @@ import { MonitorService } from './server/service/monitor.service';
 import { BatchService } from './server/service/batch.service';
 import { RdpService } from './server/service/rdp.service';
 import { RdpTunnelService } from './server/service/rdp-tunnel.service';
+import { RdpControlService } from './server/service/rdp-control.service';
 import { PortForwardService } from './server/service/port-forward.service';
 import { SSHKeyService } from './server/service/ssh-key.service';
 import { getDataPath } from './server/utils/data-dir';
@@ -65,6 +66,7 @@ let batchService: BatchService | null = null;
 let aiService: AIService | null = null;
 let rdpService: RdpService | null = null;
 let rdpTunnelService: RdpTunnelService | null = null;
+let rdpControlService: RdpControlService | null = null;
 let portForwardService: PortForwardService | null = null;
 let sshKeyService: SSHKeyService | null = null;
 
@@ -77,11 +79,12 @@ function initServices() {
   sshService = new SSHService(connectionService);
   rdpService = new RdpService(connectionService);
   rdpTunnelService = new RdpTunnelService(connectionService);
+  rdpControlService = new RdpControlService();
   skillService = new SkillService();
   auditService = new AuditService();
   monitorService = new MonitorService(connectionService);
   batchService = new BatchService(sshService, connectionService);
-  aiService = new AIService(sshService, skillService, auditService);
+  aiService = new AIService(sshService, skillService, auditService, rdpControlService);
   portForwardService = new PortForwardService(sshService);
   sshKeyService = new SSHKeyService(connectionService);
   sshService.onSessionReady((sessionId, connection) => portForwardService!.startAuto(sessionId, connection));
@@ -436,6 +439,20 @@ const config = defineConfig({
                                     if (sid) sshService.resize(sid, data.cols, data.rows);
                                     break;
                                 }
+                                case 'rdp-control-register': {
+                                    try {
+                                        if (!rdpControlService) throw new Error('RDP control service unavailable');
+                                        const client = rdpControlService.register(ws, data || {});
+                                        safeSend(JSON.stringify({ type: 'rdp-control-registered', sessionId: client.sessionId }));
+                                    } catch (err: any) {
+                                        safeSend(JSON.stringify({ type: 'error', data: err.message || 'RDP control register failed' }));
+                                    }
+                                    break;
+                                }
+                                case 'rdp-control-result': {
+                                    rdpControlService?.handleMessage(ws, msg);
+                                    break;
+                                }
                                 case 'rdp-create': {
                                     // RDP 远程桌面：通过 guacd 建立会话，Guacamole 指令帧经 WS 转发
                                     const { connectionId, width, height } = data || {};
@@ -486,21 +503,24 @@ const config = defineConfig({
                                     break;
                                 }
                                 case 'ai-agent-run': {
-                                    const { aiSessionId, message, context, skillId, locale } = data || {};
+                                    const { aiSessionId, message, context, skillId, locale, images } = data || {};
                                     if (!aiSessionId || !message) {
                                         safeSend(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params' } }));
                                         break;
                                     }
                                     aiService.agentRun(aiSessionId, message, context, (event: any) => {
                                         safeSend(JSON.stringify({ type: 'ai-agent-event', sessionId: aiSessionId, event }));
-                                    }, skillId, locale).catch((err: any) => {
+                                    }, skillId, locale, images).catch((err: any) => {
                                         safeSend(JSON.stringify({ type: 'ai-agent-event', sessionId: aiSessionId, event: { type: 'error', error: err.message } }));
                                     });
                                     break;
                                 }
                                 case 'ai-agent-stop': {
                                     const { aiSessionId: stopSid } = data || {};
-                                    if (stopSid) aiService.stopAgent(stopSid);
+                                    if (stopSid) {
+                                        aiService.stopAgent(stopSid);
+                                        rdpControlService?.cancel(stopSid);
+                                    }
                                     break;
                                 }
                             }
@@ -830,6 +850,19 @@ async function handleRoute(pathname: string, body: any) {
     if (!sessionId) throw new Error('Missing parameter: sessionId');
     aiService!.deleteDisplayHistoryFile(sessionId);
     return true;
+  }
+  // RDP AI 面板绑定已连接终端（混合模式）
+  if (pathname === '/api/ai/bindShell') {
+    const { sessionId, shellSessionId } = body || {};
+    if (!sessionId) throw new Error('Missing parameter: sessionId');
+    const ok = aiService!.bindShellSession(sessionId, shellSessionId ?? null);
+    if (!ok) throw new Error('Shell session not found or already disconnected');
+    return { sessionId, shellSessionId: aiService!.getBoundShellSession(sessionId) };
+  }
+  if (pathname === '/api/ai/getBoundShell') {
+    const { sessionId } = body || {};
+    if (!sessionId) throw new Error('Missing parameter: sessionId');
+    return { sessionId, shellSessionId: aiService!.getBoundShellSession(sessionId) };
   }
   // 获取 Skills 列表
   if (pathname === '/api/ai/getSkills') {

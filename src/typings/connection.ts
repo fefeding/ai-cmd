@@ -104,7 +104,7 @@ export interface TerminalTab {
  * WebSocket 消息协议
  */
 export interface WSMessage {
-  type: 'terminal' | 'resize' | 'create' | 'reconnect' | 'close' | 'status' | 'error' | 'conn-log' | 'zmodem' | 'ai-agent-event' | 'ai-agent-run' | 'ai-agent-stop' | 'monitor-event' | 'file-upload' | 'file-upload-result' | 'file-upload-start' | 'file-upload-chunk' | 'file-upload-end' | 'file-upload-progress' | 'rdp-create' | 'rdp-input' | 'rdp-size' | 'rdp-close' | 'rdp-frame' | 'rdp-ready';
+  type: 'terminal' | 'resize' | 'create' | 'reconnect' | 'close' | 'status' | 'error' | 'conn-log' | 'zmodem' | 'ai-agent-event' | 'ai-agent-run' | 'ai-agent-stop' | 'monitor-event' | 'file-upload' | 'file-upload-result' | 'file-upload-start' | 'file-upload-chunk' | 'file-upload-end' | 'file-upload-progress' | 'rdp-create' | 'rdp-input' | 'rdp-size' | 'rdp-close' | 'rdp-frame' | 'rdp-ready' | 'rdp-control-register' | 'rdp-control-registered' | 'rdp-control-call' | 'rdp-control-result' | 'rdp-control-cancel';
   sessionId?: string;
   data?: any;
   binary?: boolean;

@@ -115,7 +115,11 @@ app.get('/health', (req, res) => {
       return;
     }
   }
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    // 后端检测到 macOS 本地网络隐私权限拦截时置 true；VSCode 扩展据此用宿主运行时重启后端
+    localNetworkBlocked: !!(require('./dist/server/index.js').rdpTunnelService?.localNetworkBlocked),
+  });
 });
 
 // HTTP 文件上传端点（绕过 WebSocket，支持大文件）
@@ -434,7 +438,7 @@ wss.on('connection', async (ws, req) => {
 
     try {
       const serverModule = require('./dist/server/index.js');
-      const { sshService, connectionService } = serverModule;
+      const { sshService, connectionService, rdpControlService } = serverModule;
 
       if (!sshService || !connectionService) {
         console.error('[WS] Server module not loaded properly');
@@ -492,6 +496,23 @@ wss.on('connection', async (ws, req) => {
           break;
         }
 
+        case 'rdp-control-register': {
+          // IronRDP-WASM 桌面注册为 Agent 可操作的控制目标
+          try {
+            if (!rdpControlService) throw new Error('RDP control service unavailable');
+            const client = rdpControlService.register(ws, data || {});
+            safeSend(JSON.stringify({ type: 'rdp-control-registered', sessionId: client.sessionId }));
+          } catch (err) {
+            safeSend(JSON.stringify({ type: 'error', data: err.message || 'RDP control register failed' }));
+          }
+          break;
+        }
+
+        case 'rdp-control-result': {
+          if (rdpControlService) rdpControlService.handleMessage(ws, msg);
+          break;
+        }
+
         case 'rdp-create': {
           // 创建 RDP 会话（Guacamole 协议）
           try {
@@ -533,7 +554,7 @@ wss.on('connection', async (ws, req) => {
 
         case 'ai-agent-run': {
           // AI Agent run
-          const { aiSessionId, message, context, skillId, locale } = data || {};
+          const { aiSessionId, message, context, skillId, locale, images } = data || {};
           if (!aiSessionId || !message) {
             ws.send(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params' } }));
             break;
@@ -548,7 +569,7 @@ wss.on('connection', async (ws, req) => {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'ai-agent-event', sessionId: aiSessionId, event }));
             }
-          }, skillId, locale).catch((err) => {
+          }, skillId, locale, images).catch((err) => {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'ai-agent-event', sessionId: aiSessionId, event: { type: 'error', error: err.message } }));
             }
@@ -698,6 +719,7 @@ wss.on('connection', async (ws, req) => {
             const { aiService } = serverModule;
             if (aiService) {
               aiService.stopAgent(stopSid);
+              if (rdpControlService) rdpControlService.cancel(stopSid);
               console.log(`[WS] AI Agent stop requested: ${stopSid}`);
             }
           }

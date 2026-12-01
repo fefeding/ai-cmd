@@ -82,6 +82,7 @@
               :tabId="tab.id"
               :connection="getConnection(tab.connectionId)"
               :active="tab.id === store.activeTabId"
+              @open-ai-settings="openAISettings"
               @status-change="(s, sid) => handleStatusChange(tab.id, s, sid)"
             />
             <TerminalTabComp

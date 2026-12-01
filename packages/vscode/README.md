@@ -137,6 +137,16 @@ After a transfer starts, the **file transfer panel** at the bottom of the deskto
 
 Copy files inside the remote Windows (e.g. in Explorer), then click the **download** (📥) button in the RDP toolbar. The button becomes active as soon as the remote clipboard contains files; clicking it saves them to your local **Downloads** folder.
 
+#### AI chat in the RDP panel
+
+Click the 🤖 button in the RDP toolbar to open the built-in AI chat; the ⚙️ button in its header opens AI settings (wired up in the extension too). Environment info follows the session binding:
+
+- Use the **Shell** dropdown at the top of the panel to bind a connected terminal session. The AI then runs commands in that shell and shows its system info, explicitly labeled as possibly a different host from the RDP desktop. To inspect the remote Windows machine, bind an SSH session to that machine.
+- With no shell bound, only the RDP connection details (name / host / username) and an "unknown remote environment" note are shown — the extension host's OS and installed tools are **never** reported as the remote desktop's environment.
+- Environment info is collected fresh each time the chat opens and is never restored from history, so stale info is not displayed.
+
+**Desktop tools**: this chat and an editor chat bound with **Add to AI Chat** on the RDP panel share the same 12 tools and the same result format. `rdp_screenshot` (with optional `quality`/`region`), `rdp_click`, `rdp_type`, `rdp_key`, `rdp_scroll`, `rdp_clipboard`, `rdp_upload` cover observation and input; `rdp_open_url`, `rdp_paste`, `rdp_batch` and `rdp_wait_for` are one-call composites; `rdp_wait` is a fixed sleep. Screenshots reach the model as images (MCP image content / next-turn image attachment), not as base64 text. `rdp_batch` reports `failedIndex` plus the steps that already ran; `rdp_wait_for` reports `stable=false` with a reason when the screen keeps animating. `rdp_open_url` opens the URL **on the remote machine**. Detaching invalidates all tools. See the root README for the full tool table.
+
 ### Manage connections
 
 All connection management reuses the same backend and storage as the desktop / CLI app:
@@ -177,6 +187,14 @@ node "<extension-dir>/dist/mcp.js" --call session_exec '{"command":"uptime"}'
 ```
 
 It only targets the currently bound terminal and returns `NO_BINDING` after detach. No MCP config edit and no hand-written HTTP requests are needed.
+
+**RDP desktops**: right-click an RDP panel and choose **Add to AI Chat** to bind the desktop instead of a shell. The reference lists the `rdp_*` tools and carries an initial screenshot path plus a one-shot bridge example:
+
+```bash
+node "<extension-dir>/dist/mcp.js" --call rdp_screenshot '{}'
+```
+
+Tool names are normalized internally (`rdp_screenshot` → `screenshot`), so both forms work. The bridge prints the screenshot path as text; MCP clients get the image as image content. The same tools are available in the RDP panel's built-in AI chat.
 
 - Trae: attaches a terminal payload to Cascade through `workbench.action.chat.icube.open`.
 - Stock VSCode 1.105+: adds the bound terminal as a single file reference named after the connection, with no extra prompt text; older versions fall back to a tool reference or the text snapshot.

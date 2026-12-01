@@ -55,6 +55,8 @@ export class ServerLauncher {
   private launchToken?: string;
   // 后端进程意外退出时回调（用于通知用户并关闭所有面板）
   public onUnexpectedExit?: () => void;
+  // 当前后端是否以宿主 Electron 运行时（ELECTRON_RUN_AS_NODE）启动
+  private usingHostRuntime = false;
   private readonly dataDir: string;
 
   constructor(
@@ -132,8 +134,41 @@ export class ServerLauncher {
     }
   }
 
+  /**
+   * 用宿主自带的 Electron 运行时（ELECTRON_RUN_AS_NODE=1）重启后端。
+   *
+   * 背景：macOS 的「本地网络」隐私权限按进程的责任 app 授权。扩展默认用用户机器上的
+   * 真实 node（nvm / Homebrew）启动后端，这种裸二进制无法在系统设置里单独授权，
+   * 访问局域网设备（RDP / SSH 到同网段主机）会被系统以 EHOSTUNREACH 拒绝。
+   * 宿主 app（VSCode / CodeBuddy）本身可以被授权，用它的 Electron 跑后端即可继承授权。
+   *
+   * 仅在当前不是以宿主运行时启动、且宿主 execPath 可用时才重启；返回是否已重启。
+   */
+  async restartWithHostRuntime(): Promise<boolean> {
+    const hostBin = process.execPath;
+    if (!hostBin || !fs.existsSync(hostBin) || this.usingHostRuntime) {
+      return false;
+    }
+    this.log(
+      '[aicmd-server] local network blocked by macOS privacy policy, ' +
+        'restarting backend with host runtime (ELECTRON_RUN_AS_NODE=1): ' +
+        hostBin
+    );
+    this.stop();
+    this.startPromise = this.startInternal(this.startPort, hostBin);
+    try {
+      await this.startPromise;
+      return this.started && this.usingHostRuntime;
+    } finally {
+      this.startPromise = undefined;
+    }
+  }
+
   /** 实际的启动流程（逐个候选尝试）。 */
-  private async startInternal(startPort: number): Promise<string> {
+  private async startInternal(
+    startPort: number,
+    preferredNodeBin?: string
+  ): Promise<string> {
     // 打包态下后端已内联进 server.js，无需（也不存在）dist/server/index.js，跳过该预检
     if (!this.isBundledRuntime()) {
       const distServer = path.join(this.projectRoot, 'dist', 'server', 'index.js');
@@ -157,7 +192,7 @@ export class ServerLauncher {
     // 仅打包态复用已在运行的服务（桌面端 / CLI / 其它 VSCode 窗口）。
     // 源码根目录是调试场景，端口上常残留旧 runtime/server.js 或上一次 F5 的进程；
     // 复用它会让刚修改的后端代码完全不生效（RDP 连不上、只显示 [object Object]）。
-    const reused = this.isBundledRuntime()
+    const reused = this.isBundledRuntime() && !preferredNodeBin
       ? await this.findRunningServer(startPort)
       : undefined;
     if (reused !== undefined) {
@@ -169,12 +204,15 @@ export class ServerLauncher {
 
     // GUI 扩展宿主的 PATH 通常不含 nvm 等用户级 node，逐个候选尝试直到成功
     const errors: string[] = [];
-    for (const nodeBin of this.resolveNodeCandidates()) {
+    const candidates = this.resolveNodeCandidates();
+    if (preferredNodeBin) candidates.unshift(preferredNodeBin);
+    for (const nodeBin of new Set(candidates)) {
       this.port = await this.findAvailablePort(startPort);
       const err = await this.tryStart(nodeBin, serverJs);
       if (!err) {
         this.started = true;
         this.nodeBin = nodeBin;
+        this.usingHostRuntime = nodeBin === process.execPath;
         this.log(`[aicmd-server] ready at ${this.url} (node: ${nodeBin})`);
         return this.url;
       }
@@ -299,6 +337,35 @@ export class ServerLauncher {
     });
 
     return this.waitForReady(8000);
+  }
+
+  /**
+   * 检查后端是否报告被 macOS 本地网络权限拦截；若是且当前用的是裸 node，则用宿主
+   * Electron 运行时重启后端以继承宿主 app 的授权。应在打开 RDP 面板前调用。
+   * 返回是否执行了重启（调用方可据此提示用户稍后重试）。
+   */
+  async recoverFromLocalNetworkBlock(): Promise<boolean> {
+    if (this.usingHostRuntime || !this.started) return false;
+    let blocked = false;
+    try {
+      const res = await new Promise<http.IncomingMessage | undefined>((resolve) => {
+        const req = http.get(
+          `http://127.0.0.1:${this.port}/health${this.launchToken ? `?token=${this.launchToken}` : ''}`,
+          (r) => resolve(r)
+        );
+        req.on('error', () => resolve(undefined));
+        req.setTimeout(1000, () => { req.destroy(); resolve(undefined); });
+      });
+      if (!res) return false;
+      let data = '';
+      res.on('data', (c) => (data += c));
+      await new Promise<void>((resolve) => res.on('end', resolve));
+      try { blocked = JSON.parse(data)?.localNetworkBlocked === true; } catch { /* ignore */ }
+    } catch {
+      return false;
+    }
+    if (!blocked) return false;
+    return this.restartWithHostRuntime();
   }
 
   /** 轮询直到服务可响应；失败返回错误描述（不抛异常）。 */

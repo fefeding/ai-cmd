@@ -890,12 +890,18 @@ export class SSHService {
     }
 
     // local 会话或未捕获的 SSH 会话
+    const sessionType = meta?.type ?? this.sessions.get(sessionId)?.type;
     let info: string;
-    if (meta?.type === 'ssh') {
+    if (sessionType === 'ssh') {
       // SSH 但没有 pending，主动运行命令采集系统信息
       info = await this.activeCollectRemoteSystemInfo(sessionId);
-    } else {
+    } else if (sessionType === 'local') {
       info = this.collectLocalSystemInfo();
+    } else {
+      // 未知会话（例如 RDP 面板的虚拟 sessionId `rdp-<tabId>`）绝不能回退到
+      // 服务端本机信息，否则会把本机 OS/工具误报成远端机器的环境。
+      console.warn(`[SSH] No session metadata for ${sessionId}, skip system info collection`);
+      return '';
     }
     if (meta) {
       meta.systemContext = info;

@@ -71,6 +71,17 @@
       <i class="bi bi-search"></i>
     </button>
 
+    <!-- 一键添加到 AI 对话（与远程桌面工具栏一致，仅 VSCode + AI 插件环境显示） -->
+    <button
+      v-if="chatSupported && status === 'connected'"
+      class="ai-toggle-btn"
+      :style="showAIChat ? { right: (aiChatWidth + 172) + 'px' } : { right: '172px' }"
+      @click="handleContextAddToChat"
+      :title="t('context.addToAiChat')"
+    >
+      <i class="bi bi-chat-square-text"></i>
+    </button>
+
     <!-- 终端搜索条 -->
     <div v-if="showSearch" class="terminal-search-bar">
       <i class="bi bi-search"></i>

@@ -14,6 +14,9 @@ export interface TerminalChatContext {
   host?: string;
   username?: string;
   snapshot: string;
+  /** RDP 初始截图落盘路径，随引用带入，便于模型直接查看首屏 */
+  screenshotPath?: string;
+  sessionKind?: 'terminal' | 'rdp';
   /** 「添加到 AI 对话」时由 MCP 桥接给出的工具使用提示 */
   toolHint?: string;
   /** 随引用一起带入的通道信息（含一次性桥接命令），不改任何全局配置 */
@@ -53,7 +56,7 @@ function vsCodeAtLeast(major: number, minor: number): boolean {
 }
 
 /** 用连接名生成一个上下文文件，作为原生 VSCode 对话中的引用 chip。 */
-function terminalReferenceFile(name: string, target: string): vscode.Uri {
+function terminalReferenceFile(name: string, target: string, kind: 'terminal' | 'rdp' = 'terminal'): vscode.Uri {
   const safeName = name.replace(/[^\p{L}\p{N}._@-]+/gu, '_').slice(0, 80) || 'AICmd';
   const dir = path.join(os.tmpdir(), 'aicmd-chat');
   fs.mkdirSync(dir, { recursive: true });
@@ -64,7 +67,12 @@ function terminalReferenceFile(name: string, target: string): vscode.Uri {
         target ? `- 目标：${target}` : '',
         '- 状态：已绑定到当前对话，工具无需会话 id。',
         '',
-        '操作方式：使用对话中已启用的 AICmd 工具。',
+        kind === 'rdp'
+          ? '操作方式：使用 rdp_* 工具操作远程桌面（真实 GUI 操作，会记入审计日志）。'
+          : '操作方式：使用对话中已启用的 AICmd 工具。',
+        ...(kind === 'rdp'
+          ? ['- rdp_screenshot：截图并保存到本地文件', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload：操作桌面']
+          : []),
         '- aicmd_sessionInfo：查看终端信息',
         '- aicmd_sessionRead：读取当前屏幕',
         '- aicmd_sessionExec：在用户可见终端执行命令（带审计）',
@@ -77,7 +85,12 @@ function terminalReferenceFile(name: string, target: string): vscode.Uri {
         target ? `- Target: ${target}` : '',
         '- Status: bound to this conversation; tools need no session id.',
         '',
-        'Operate it with the AICmd tools enabled in this conversation:',
+        kind === 'rdp'
+          ? 'Operate the desktop with rdp_* tools (real GUI actions, audited):'
+          : 'Operate it with the AICmd tools enabled in this conversation:',
+        ...(kind === 'rdp'
+          ? ['- rdp_screenshot: capture screen to a local file', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload: operate the GUI']
+          : []),
         '- aicmd_sessionInfo: terminal info',
         '- aicmd_sessionRead: read the current screen',
         '- aicmd_sessionExec: run a command in the visible terminal (audited)',
@@ -172,6 +185,7 @@ export interface BoundSessionInfo {
   sessionName: string;
   connectionId: string;
   type: string;
+  kind?: 'terminal' | 'rdp';
   connectionName?: string;
   host?: string;
   username?: string;
@@ -188,6 +202,7 @@ export interface ChannelDescriptor {
   username?: string;
   connectionId: string;
   type: string;
+  kind?: 'terminal' | 'rdp';
   /** 一次性桥接入口：不写全局 MCP 配置，解绑后自动失效 */
   bridge: {
     command: string;
@@ -413,18 +428,36 @@ export class McpToolBridge implements vscode.Disposable {
       username: bound.username,
       connectionId: bound.connectionId,
       type: bound.type,
+      kind: bound.kind,
       bridge: {
         command: server.command,
         args: server.args,
         env: server.env,
-        tools: [
-          'session_info',
-          'session_read',
-          'session_exec',
-          'session_output',
-          'session_interrupt',
-          'session_detach',
-        ],
+        tools: bound.kind === 'rdp'
+          ? [
+              'session_info',
+              'rdp_screenshot',
+              'rdp_click',
+              'rdp_type',
+              'rdp_key',
+              'rdp_scroll',
+              'rdp_clipboard',
+              'rdp_upload',
+              'rdp_wait',
+              'rdp_open_url',
+              'rdp_paste',
+              'rdp_batch',
+              'rdp_wait_for',
+              'session_detach',
+            ]
+          : [
+              'session_info',
+              'session_read',
+              'session_exec',
+              'session_output',
+              'session_interrupt',
+              'session_detach',
+            ],
       },
     };
   }
@@ -600,8 +633,9 @@ export class ChatContextBridge implements vscode.Disposable {
       const capability = await this.capability();
       if (!capability.available || !capability.adapter) return false;
 
+      const isRdp = context.sessionKind === 'rdp';
       const name = context.sessionName || context.sessionId || t('终端', 'Terminal');
-      const label = `@Terminal · ${name}`;
+      const label = `${isRdp ? '@RemoteDesktop' : '@Terminal'} · ${name}`;
       const target = [
         context.connectionType,
         context.host
@@ -609,14 +643,23 @@ export class ChatContextBridge implements vscode.Disposable {
           : '',
       ].filter(Boolean).join(' ');
       const snapshot =
-        context.snapshot.trim() || t('（终端暂无输出）', '(no terminal output yet)');
+        context.snapshot.trim() ||
+        (isRdp ? t('（远程桌面连接信息）', '(remote desktop connection info)') : t('（终端暂无输出）', '(no terminal output yet)'));
       const text = [
         isChinese
-          ? `[AICmd] 终端会话「${name}」${target ? `(${target})` : ''}的输出快照：`
-          : `[AICmd] Output snapshot of terminal "${name}"${target ? ` (${target})` : ''}:`,
+          ? `[AICmd] ${isRdp ? '远程桌面' : '终端会话'}「${name}」${target ? `(${target})` : ''}的连接信息/快照：`
+          : `[AICmd] ${isRdp ? 'Remote desktop' : 'Output snapshot of terminal'} "${name}"${target ? ` (${target})` : ''}:`,
         '',
         ...(context.toolHint ? [context.toolHint, ''] : []),
         ...(context.channelInfo ? [context.channelInfo, ''] : []),
+        ...(context.screenshotPath
+          ? [
+              isChinese
+                ? `[AICmd] 绑定时的初始桌面截图：${context.screenshotPath}（需要看画面时用 rdp_screenshot 获取最新截图）`
+                : `[AICmd] Initial desktop screenshot at bind time: ${context.screenshotPath} (call rdp_screenshot for a fresh view)`,
+              '',
+            ]
+          : []),
         snapshot,
       ].join('\n');
       const lines = text.split('\n');
@@ -665,7 +708,7 @@ export class ChatContextBridge implements vscode.Disposable {
         case 'workbench-chat':
           if (context.nativeTools && vsCodeAtLeast(1, 105)) {
             // 以连接名命名的上下文文件 = 对话里的引用 chip；输入框只留空白，不发送。
-            const reference = terminalReferenceFile(name, target);
+            const reference = terminalReferenceFile(name, target, isRdp ? 'rdp' : 'terminal');
             await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
               query: ' ',
               isPartialQuery: true,

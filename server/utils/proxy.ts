@@ -126,6 +126,51 @@ export function isDnsResolutionError(err: unknown): boolean {
   return collectErrorCodes(err).some((code) => code.startsWith('EAI_') || code === 'ENOTFOUND');
 }
 
+/**
+ * 失败形态是否符合 macOS「本地网络」隐私权限（Local Network Privacy）拦截。
+ *
+ * macOS 15+ 对未授权进程访问局域网设备（同网段的其他主机）直接返回 EHOSTUNREACH，
+ * 而网关、公网、127.0.0.1 都不受影响。典型表现：ping / nc / curl 都通，唯独本进程
+ * 的 net.connect 立刻 EHOSTUNREACH，且重试无效（是策略拒绝不是瞬时抖动）。
+ *
+ * 这里只做保守的形态匹配：macOS + tcp-connect 阶段 + EHOSTUNREACH/EPERM + 目标是
+ * 私有地址 + 直连（走代理时连的是代理，不受此限制）。满足即提示用户授权，
+ * 由上层决定是否切换到宿主运行时重启。
+ */
+export function looksLikeMacLocalNetworkBlock(
+  err: unknown,
+  targetHost: string,
+  viaProxy: boolean,
+): boolean {
+  if (process.platform !== 'darwin' || viaProxy) return false;
+  if (!(err instanceof SocketPhaseError) || err.phase !== 'tcp-connect') return false;
+  const codes = collectErrorCodes(err);
+  if (!codes.includes('EHOSTUNREACH') && !codes.includes('EPERM')) return false;
+  return isPrivateOrLocalAddress(targetHost);
+}
+
+/** 是否为私有 / 链路本地 / 回环地址（IPv4 与 IPv6 字面量；域名不算，走 mDNS 的 .local 除外） */
+function isPrivateOrLocalAddress(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+  if (h === 'localhost' || h.endsWith('.local')) return true;
+  const family = net.isIP(h);
+  if (!family) return false;
+  if (family === 4) {
+    const [a, b] = h.split('.').map(Number);
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  return h === '::1' || h.startsWith('fe80') || h.startsWith('fc') || h.startsWith('fd');
+}
+
+/** 面向用户的授权指引（中英双语，按系统语言无关的方式同时给出） */
+export const MAC_LOCAL_NETWORK_HINT =
+  'macOS 已拦截本进程访问局域网设备（本地网络隐私权限）。' +
+  '请到「系统设置 → 隐私与安全性 → 本地网络」授权启动本服务的应用（终端 / VSCode / CodeBuddy / AICmd），' +
+  '完全退出并重启该应用后重试；无法授权时可用 sudo 启动服务作为临时绕过。' +
+  ' / macOS blocked this process from reaching LAN devices (Local Network Privacy). ' +
+  'Grant "Local Network" access to the app that launched this service in System Settings → Privacy & Security, ' +
+  'then fully quit and relaunch it. As a workaround, start the service with sudo.';
+
 export interface ResolvedProxy {
   type: 'http' | 'https' | 'socks4' | 'socks5';
   host: string;

@@ -10,6 +10,7 @@ import { RdpTunnelService } from './service/rdp-tunnel.service';
 import { PortForwardService } from './service/port-forward.service';
 import { SSHKeyService } from './service/ssh-key.service';
 import { McpBridgeService } from './service/mcp-bridge.service';
+import { RdpControlService } from './service/rdp-control.service';
 
 // server.js 通过 dist/server/index.js 取用统一的 /ws/rdp 鉴权实现
 export { validateRdpWsRequest } from './utils/rdp-ws';
@@ -20,15 +21,17 @@ const connectionService = new ConnectionService();
 const sshService = new SSHService(connectionService);
 const rdpService = new RdpService(connectionService);
 const rdpTunnelService = new RdpTunnelService(connectionService);
+// RDP 桌面控制通道：把工具的 screenshot/click/type 等调用转发给浏览器里的 WASM 会话
+const rdpControlService = new RdpControlService();
 const skillService = new SkillService();
 const auditService = new AuditService();
 const monitorService = new MonitorService(connectionService);
 const batchService = new BatchService(sshService, connectionService);
-const aiService = new AIService(sshService, skillService, auditService);
+const aiService = new AIService(sshService, skillService, auditService, rdpControlService);
 const portForwardService = new PortForwardService(sshService);
 const sshKeyService = new SSHKeyService(connectionService);
 // MCP 会话桥接：让 AI 编辑器的对话只操作用户显式添加的那一个终端会话
-const mcpBridgeService = new McpBridgeService(sshService, connectionService, auditService);
+const mcpBridgeService = new McpBridgeService(sshService, connectionService, auditService, rdpControlService);
 
 // 会话生命周期：端口转发随 SSH 会话自动启停
 sshService.onSessionReady((sessionId, connection) => portForwardService.startAuto(sessionId, connection));
@@ -240,7 +243,7 @@ export async function handleRoutes(pathname: string, body: any) {
     if (pathname === '/api/ai/getSystemContext') {
       const { sessionId } = body;
       if (!sessionId) throw Error('Missing parameter: sessionId');
-      return await sshService.getSystemContext(sessionId);
+      return await aiService.getSystemContext(sessionId);
     }
 
     // 获取 AI 对话显示历史（前端恢复用）
@@ -277,6 +280,21 @@ export async function handleRoutes(pathname: string, body: any) {
       if (!sessionId) throw Error('Missing parameter: sessionId');
       aiService.deleteDisplayHistoryFile(sessionId);
       return true;
+    }
+
+    // RDP AI 面板绑定一个已连接的终端会话，让同一 Agent 可执行 shell 命令
+    if (pathname === '/api/ai/bindShell') {
+      const { sessionId, shellSessionId } = body || {};
+      if (!sessionId) throw Error('Missing parameter: sessionId');
+      const ok = aiService.bindShellSession(sessionId, shellSessionId ?? null);
+      if (!ok) throw Error('Shell session not found or already disconnected');
+      return { sessionId, shellSessionId: aiService.getBoundShellSession(sessionId) };
+    }
+
+    if (pathname === '/api/ai/getBoundShell') {
+      const { sessionId } = body || {};
+      if (!sessionId) throw Error('Missing parameter: sessionId');
+      return { sessionId, shellSessionId: aiService.getBoundShellSession(sessionId) };
     }
 
     // 获取 Skills 列表
@@ -467,6 +485,13 @@ export async function handleRoutes(pathname: string, body: any) {
       return true;
     }
 
+    // 在绑定的远程桌面上执行 rdp_* 工具（不接受 sessionId）
+    if (pathname === '/api/mcp/rdp') {
+      const { method, params, timeoutMs } = body || {};
+      if (!method) throw Error('Missing parameter: method');
+      return await mcpBridgeService.rdp(method, params || {}, timeoutMs);
+    }
+
     // RDP: 会话状态（IronRDP-WASM 隧道，不再依赖 guacd）
     if (pathname === '/api/rdp/getSessions') {
       return rdpTunnelService.getSessions();
@@ -480,4 +505,4 @@ export async function handleRoutes(pathname: string, body: any) {
 }
 
 // 导出服务实例供 WebSocket 使用
-export { connectionService, sshService, rdpService, rdpTunnelService, aiService, skillService, auditService, monitorService, batchService, portForwardService, sshKeyService, mcpBridgeService };
+export { connectionService, sshService, rdpService, rdpTunnelService, rdpControlService, aiService, skillService, auditService, monitorService, batchService, portForwardService, sshKeyService, mcpBridgeService };

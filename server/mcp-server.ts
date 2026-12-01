@@ -21,9 +21,11 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { RDP_TOOLS, isRdpToolName, normalizeRdpMethod, rdpTimeoutMs, supportedMethodsText, summarizeRdpResult } from './rdp-tools';
+import type { RdpMethod } from './rdp-tools';
 
 const SERVER_NAME = 'aicmd';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 const DISCOVERY_FILE = 'mcp-session.json';
 /** 已支持的协议版本（后一项为最新） */
 const PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18'];
@@ -47,7 +49,11 @@ const INSTRUCTIONS =
   'Start with session_info to learn which machine you are on; prefer session_read (no side effects) to inspect the screen. ' +
   'session_exec returns the command exit code and finishes correctly even when the command produces no output. ' +
   'If output is truncated, call session_output with the returned outputId/offset to read the rest instead of rerunning the command. ' +
-  'Explain destructive operations before running them. Keep each command line under ~4000 characters (terminal input line limit).';
+  'Explain destructive operations before running them. Keep each command line under ~4000 characters (terminal input line limit). ' +
+  'If the attached session is a remote desktop, use rdp_screenshot to inspect the screen and rdp_click / rdp_key / rdp_clipboard to operate it; those tools perform real GUI actions. ' +
+  'Use rdp_open_url for URLs, rdp_paste for long or non-ASCII text, rdp_batch for multi-step GUI flows, and rdp_wait_for instead of a fixed sleep before a screenshot. ' +
+  'Prefer the long-lived MCP server tools over one-shot --call commands when both are available; --call is only a fallback. ' +
+  'session_exec / session_read only work when a terminal is attached.';
 
 /** 面向用户的业务错误：以 isError 结果返回，而不是 JSON-RPC 协议错误 */
 class ToolFailure extends Error {}
@@ -260,15 +266,52 @@ const TOOLS: ToolDef[] = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
   },
+  // ---- 远程桌面工具：只有绑定 RDP 桌面时才可用；定义与内置 Agent 共用 ----
+  ...RDP_TOOLS.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.parameters,
+    annotations: tool.annotations,
+  })),
 ];
 
+type ImageContent = { type: 'image'; data: string; mimeType: string };
+type ToolContent = { type: 'text'; text: string } | ImageContent;
+
 interface ToolResult {
-  content: Array<{ type: 'text'; text: string }>;
+  content: ToolContent[];
   isError?: boolean;
 }
 
 function text(body: string, isError = false): ToolResult {
   return { content: [{ type: 'text', text: body }], ...(isError ? { isError: true } : {}) };
+}
+
+/** MCP image content 的体积上限；超过则只返回路径并在文本里说明 */
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+/** 截图已由后端落盘，这里读文件生成 MCP image content（不把 base64 塞进工具文本）。 */
+function imageContent(filePath: unknown): ImageContent | { tooLarge: true; size: number } | undefined {
+  if (typeof filePath !== 'string' || !filePath) return undefined;
+  try {
+    const data = fs.readFileSync(filePath);
+    if (!data.length) return undefined;
+    if (data.length > MAX_IMAGE_BYTES) return { tooLarge: true, size: data.length };
+    return {
+      type: 'image',
+      data: data.toString('base64'),
+      mimeType: filePath.endsWith('.png') ? 'image/png' : 'image/jpeg',
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function rdpTextBody(name: string, result: any): string {
+  const method = normalizeRdpMethod(name) || 'screenshot';
+  // 后端已把 data URI 落盘成路径文本（result.image = "Screenshot saved to ..."），这里直接作为附注
+  const saved = typeof result?.image === 'string' && !result.image.startsWith('data:image/') ? `\n${result.image}` : '';
+  return summarizeRdpResult(method as RdpMethod, result, saved.trim());
 }
 
 async function dispatch(params: any): Promise<ToolResult> {
@@ -353,9 +396,37 @@ async function dispatch(params: any): Promise<ToolResult> {
       case 'session_detach':
         await post('/api/mcp/unbind', {}, REQUEST_TIMEOUT_MS);
         return text('已解除绑定 / Terminal detached from this conversation.');
-      default:
+      default: {
+        if (name.startsWith('rdp_')) {
+          // 工具名 -> method 的归一化在这一层完成；后端与浏览器只接收不带前缀的 method。
+          if (!isRdpToolName(name)) {
+            return text(`Unknown RDP tool: ${name}. Supported: ${supportedMethodsText()}`, true);
+          }
+          const method = normalizeRdpMethod(name)!;
+          const result = await post(
+            '/api/mcp/rdp',
+            { method, params: args },
+            rdpTimeoutMs(method) + EXEC_GRACE_MS
+          );
+          const images: ImageContent[] = [];
+          const notes: string[] = [];
+          for (const file of [result?.imagePath, ...(Array.isArray(result?.imagePaths) ? result.imagePaths.slice(0, 4) : [])]) {
+            const content = imageContent(file);
+            if (!content) continue;
+            if ('tooLarge' in content) {
+              notes.push(`[image ${file} is ${(content.size / 1024 / 1024).toFixed(1)}MB, too large to attach; read the file path above directly]`);
+              continue;
+            }
+            if (!images.some((item) => item.data === content.data)) images.push(content);
+          }
+          const body = rdpTextBody(name, result) + (notes.length ? `\n${notes.join('\n')}` : '');
+          // batch 中途失败是业务结果（ok=false），以 isError 让模型注意到，但仍是 ToolResult 而非协议错误
+          const isError = result?.ok === false;
+          return { content: [{ type: 'text', text: body }, ...images], ...(isError ? { isError: true } : {}) };
+        }
         // 未知工具属于协议层错误
         throw new RpcError(-32602, `Unknown tool: ${name}`);
+      }
     }
   } catch (e: any) {
     // 协议层错误（未知工具 / 内部错误）要作为 JSON-RPC error 返回，不能降级成工具结果
@@ -477,7 +548,14 @@ async function runOnce(): Promise<void> {
   }
   try {
     const result = await dispatch({ name, arguments: args });
-    for (const item of result.content) process.stdout.write(`${item.text}\n`);
+    let imageCount = 0;
+    for (const item of result.content) {
+      if (item.type === 'text') process.stdout.write(`${item.text}\n`);
+      else imageCount++;
+    }
+    // 一次性命令的 stdout 是纯文本；image content 会交给 stdio MCP 客户端，
+    // 这里只提示数量，避免把 base64 打进对话。
+    if (imageCount) process.stdout.write(`[${imageCount} image(s) returned as MCP image content]\n`);
     if (result.isError) process.exitCode = 1;
   } catch (e: any) {
     process.stderr.write(`[aicmd-mcp] ${e?.message || e}\n`);

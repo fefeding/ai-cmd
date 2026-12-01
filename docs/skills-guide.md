@@ -144,6 +144,22 @@ Present results as a structured report:
 4. Recommendations at the end
 ```
 
+### 6. 远程桌面（RDP）操作步骤
+
+如果技能需要通过图形界面操作 Windows，请直接写明 `rdp_*` 工具的使用顺序。这些工具在**面板内置 AI 对话**和**绑定到编辑器对话的 RDP 桌面**中完全一致，技能无需区分宿主。
+
+```markdown
+## GUI Steps
+
+1. Call rdp_screenshot to see the current desktop (use region for small text).
+2. Use rdp_open_url to navigate; prefer rdp_paste over rdp_type for long text.
+3. Use rdp_batch for click/type/key sequences with a total time budget.
+4. Wait with rdp_wait_for, not a fixed rdp_wait + screenshot; if stable=false, the screen is loaded but animating.
+5. If rdp_batch returns ok=false, check failedIndex and results — earlier steps already happened, so do not rerun the whole batch.
+```
+
+`rdp_open_url` 会在远程机器上打开网址；URL 需为 `http(s)`。截图通过图片（而非 base64 文本）交给模型，多张截图（一个 batch 里）都会被附上。完整工具表见根目录 README。
+
 ## 技能来源与优先级
 
 ```

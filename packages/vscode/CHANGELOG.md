@@ -1,8 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- RDP AI 桌面操作能力统一：内置 AI 对话与编辑器 MCP 对话共用 `server/rdp-tools.ts` 中的同一份工具定义与摘要逻辑。`rdp_screenshot` 支持裁剪与质量参数；新增 `rdp_open_url`、`rdp_paste`、`rdp_batch`、`rdp_wait_for` 组合工具；截图以 MCP image content / 下一轮图片附件交给模型，多图（batch）不再互相覆盖。
+- 修复外部 MCP 桥接未剥离 `rdp_` 前缀导致所有 RDP 工具调用失败的问题；改为工具名与方法名双向归一化 + allowlist，未知工具给出支持列表。
+- `rdp_batch` 失败时保留已执行步骤与 `failedIndex`；超时改为整批总预算，取消可在步骤间生效；`rdp_wait_for` 单帧独立超时，持续动画时返回 `stable=false` 与原因而不是无限等待。
+- 截图落到 0700 私有目录、文件权限 0600，30 分钟 TTL 清理且不进审计日志 / HTTP 响应（始终以路径 + image content 形式交付）；添加到 AI 对话时附带首屏截图路径。
+- 补充 MCP/RDP 回归测试（前缀映射、截图多图、组合工具、预算与取消、文件权限、内置 Agent 与 MCP 摘要一致性），所有测试通过。
+
 ## 1.1.5
 
 - 修复 SSH 私钥格式转换逻辑：规范化不同换行与密钥类型，补充回归测试。
+- 修复 RDP 面板内置 AI 对话的设置按钮无响应：Web / Electron / VSCode 插件三种入口均已接通 `open-ai-settings`。
+- 修复 RDP 内置 AI 对话把服务端本机系统信息误报为远程桌面信息：未知会话不再回退到本机采集；绑定 shell 时展示该 shell 的环境并标注可能与桌面不同，未绑定时只显示 RDP 连接信息并提示远程环境未知；环境信息不再从聊天历史恢复。
 
 ## 1.1.4
 

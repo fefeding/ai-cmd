@@ -1,9 +1,13 @@
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { ensureDataDir, getDataPath } from '../utils/data-dir';
 import { assessDangerousCommand } from '../utils/shell';
 import type { SSHService } from './ssh.service';
 import type { ConnectionService } from './connection.service';
 import type { AuditService } from './audit.service';
+import { normalizeRdpMethod, rdpTimeoutMs, supportedMethodsText } from '../rdp-tools';
+import { BatchFailure } from './rdp-control.service';
 
 /**
  * MCP 会话桥接服务
@@ -32,15 +36,86 @@ const MAX_OUTPUT_LENGTH = 20000;
 /** 完整输出缓冲区上限，避免一条命令把内存打爆 */
 const MAX_OUTPUT_BUFFER_LENGTH = 200000;
 
+/** 截图落盘：放在仅当前用户可读的私有子目录，每个会话固定文件名覆盖，旧的按 TTL 清理 */
+const SCREENSHOT_PREFIX = 'aicmd-rdp-';
+const SCREENSHOT_TTL_MS = 30 * 60 * 1000;
+/** 旧截图清理最多每 5 分钟扫一次 tmpdir，避免每次 RDP 调用都同步遍历目录 */
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+let lastCleanupAt = 0;
+
+/** 所有 AICmd 截图放在 tmpdir 下一个 0700 子目录，文件本身 0600：远程桌面画面可能含敏感信息 */
+function screenshotDir(): string {
+  const dir = path.join(os.tmpdir(), 'aicmd-rdp-shots');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+  } catch { /* ignore */ }
+  return dir;
+}
+
+function screenshotPath(sessionId: string, ext: string): string {
+  const safe = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'session';
+  return path.join(screenshotDir(), `${SCREENSHOT_PREFIX}${safe}.${ext}`);
+}
+
+function persistScreenshot(image: unknown, sessionId: string): { text: string; file: string } | undefined {
+  if (typeof image !== 'string' || !image.startsWith('data:image/')) return undefined;
+  try {
+    const base64 = image.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
+    const ext = image.startsWith('data:image/png') ? 'png' : 'jpg';
+    const file = screenshotPath(sessionId, ext);
+    fs.writeFileSync(file, Buffer.from(base64, 'base64'), { mode: 0o600 });
+    return { text: `Screenshot saved to ${file}`, file };
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanupOldScreenshots(keep: string[]): void {
+  const now = Date.now();
+  if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
+  lastCleanupAt = now;
+  try {
+    const dir = screenshotDir();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(SCREENSHOT_PREFIX)) continue;
+      const file = path.join(dir, name);
+      if (keep.includes(file)) continue;
+      try {
+        if (now - fs.statSync(file).mtimeMs > SCREENSHOT_TTL_MS) fs.unlinkSync(file);
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+/** 落盘失败时把 base64 从结果里剔除：截图 data URI 不进审计日志、不进 HTTP 响应 */
+function stripUnsavedImage<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value;
+  if (typeof (value as any).image === 'string' && (value as any).image.startsWith('data:image/')) {
+    const { image: _image, ...rest } = value as any;
+    return { ...rest, image: 'Screenshot captured (failed to save file; image dropped)' } as T;
+  }
+  return value;
+}
+
 export interface BoundSession {
   sessionId: string;
   sessionName: string;
   connectionId: string;
   type: string;
+  /** terminal = SSH/本地 shell；rdp = 浏览器内的 IronRDP-WASM 桌面 */
+  kind: 'terminal' | 'rdp';
   connectionName?: string;
   host?: string;
   username?: string;
   boundAt: number;
+}
+
+/** RDP 控制通道（与 AIService 使用的同一个实例） */
+interface IRdpControlForMcp {
+  isAlive(sessionId: string): boolean;
+  getClient?(sessionId: string): { connectionId?: string; name?: string; host?: string; username?: string } | undefined;
+  call<T = any>(sessionId: string, method: string, params?: Record<string, any>, timeoutMs?: number): Promise<T>;
 }
 
 export interface McpExecResult {
@@ -144,7 +219,8 @@ export class McpBridgeService {
   constructor(
     private readonly sshService: SSHService,
     private readonly connectionService: ConnectionService,
-    private readonly auditService: AuditService
+    private readonly auditService: AuditService,
+    private readonly rdpControl?: IRdpControlForMcp
   ) {
     // 会话关闭（终端面板关闭、断线）即解除绑定，避免 AI 继续对一个已不存在的会话操作
     this.sshService.onSessionClose((sessionId) => {
@@ -170,15 +246,19 @@ export class McpBridgeService {
         'MCP 绑定仅在 server.js 启动的服务下可用 / MCP binding is only available for the server.js runtime'
       );
     }
-    const session = this.sshService.getSession(id);
-    if (!session) {
+    const terminalSession = this.sshService.getSession(id);
+    const rdpClient = !terminalSession && this.rdpControl?.isAlive(id)
+      ? this.rdpControl.getClient?.(id)
+      : undefined;
+    if (!terminalSession && !rdpClient && !this.rdpControl?.isAlive(id)) {
       throw new Error('会话不存在或已断开 / Session not found or already closed');
     }
 
     let detail: Partial<BoundSession> = {};
+    const sourceConnectionId = terminalSession?.connectionId || rdpClient?.connectionId || '';
     try {
-      const conn: any = session.connectionId
-        ? await this.connectionService.getConnectionById(session.connectionId)
+      const conn: any = sourceConnectionId
+        ? await this.connectionService.getConnectionById(sourceConnectionId)
         : undefined;
       // 只取非敏感字段，绝不把解密后的凭据带进绑定信息
       if (conn) {
@@ -193,14 +273,16 @@ export class McpBridgeService {
       /* 连接配置读取失败不影响绑定 */
     }
 
+    const isRdp = !terminalSession;
     const bound: BoundSession = {
       sessionId: id,
-      sessionName: session.name || session.connectionId || id,
-      connectionId: session.connectionId || '',
-      type: detail.type || session.type || 'ssh',
-      connectionName: detail.connectionName,
-      host: detail.host,
-      username: detail.username,
+      sessionName: terminalSession?.name || rdpClient?.name || sourceConnectionId || id,
+      connectionId: sourceConnectionId,
+      type: isRdp ? 'rdp' : detail.type || (terminalSession as any)?.type || 'ssh',
+      kind: isRdp ? 'rdp' : 'terminal',
+      connectionName: detail.connectionName || rdpClient?.name,
+      host: detail.host || rdpClient?.host,
+      username: detail.username || rdpClient?.username,
       boundAt: Date.now(),
     };
     this.bound = bound;
@@ -223,15 +305,18 @@ export class McpBridgeService {
 
   /** 当前绑定的会话；会话已不存在时自动解绑并返回 null */
   status(): BoundSession | null {
-    if (this.bound && !this.sshService.getSession(this.bound.sessionId)) {
-      this.unbind();
-    }
+    if (!this.bound) return null;
+    const alive = this.bound.kind === 'rdp'
+      ? !!this.rdpControl?.isAlive(this.bound.sessionId)
+      : !!this.sshService.getSession(this.bound.sessionId);
+    if (!alive) this.unbind();
     return this.bound;
   }
 
   /** 读取绑定会话最近的终端输出（不执行任何命令，无副作用） */
   read(lines?: number): string {
     const bound = this.requireBound();
+    if (bound.kind !== 'terminal') throw new Error('当前绑定的是远程桌面，请改用 rdp_screenshot / rdp_* 工具');
     const maxLines = Math.min(Math.max(Number(lines) || 100, 10), 400);
     return this.sshService.getOutputBuffer(bound.sessionId, maxLines);
   }
@@ -264,9 +349,105 @@ export class McpBridgeService {
     };
   }
 
+  /**
+   * 在绑定的远程桌面上执行一个 GUI 工具（screenshot/click/type/...）。
+   * 与终端工具一样不接受 sessionId，只能作用于当前绑定会话。
+   */
+  async rdp(method: string, params: Record<string, any> = {}, timeoutMs?: number): Promise<any> {
+    const bound = this.requireBound();
+    if (bound.kind !== 'rdp') {
+      throw new Error('当前绑定的是终端会话，RDP 工具需要先把远程桌面添加到 AI 对话 / A terminal is attached; attach an RDP desktop to use rdp_* tools');
+    }
+    if (!this.rdpControl) throw new Error('RDP control channel unavailable');
+    const normalized = normalizeRdpMethod(method);
+    if (!normalized) {
+      throw new Error(`Unknown RDP method: ${method}. Supported: ${supportedMethodsText()}`);
+    }
+
+    const startedAt = Date.now();
+    const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : rdpTimeoutMs(normalized);
+    let raw: any;
+    try {
+      raw = await this.rdpControl.call(bound.sessionId, normalized, params, effectiveTimeout);
+    } catch (err: any) {
+      const duration = Date.now() - startedAt;
+      // rdp_batch 中途失败：已执行步骤仍需落盘并返回，否则模型不知道哪些点击已经真实发生
+      if (err instanceof BatchFailure) {
+        const salvaged = this.persistRdpResults({ results: err.results }, bound.sessionId);
+        const results: any[] = salvaged.result.results || [];
+        const failed = results[err.failedIndex] || {};
+        const response = {
+          ok: false,
+          method: normalized,
+          durationMs: duration,
+          failedIndex: err.failedIndex,
+          failedMethod: failed.method,
+          error: err.message,
+          aborted: !err.stepFailure,
+          results,
+          ...(salvaged.imagePaths.length ? { imagePaths: salvaged.imagePaths } : {}),
+        };
+        this.audit(bound, `mcp.rdp.${normalized}`, JSON.stringify(params), JSON.stringify(response), duration, 'error');
+        return response;
+      }
+      throw err;
+    }
+
+    // 截图（含 wait_for / batch 里的截图）落盘：文本里只保留路径，
+    // base64 交给上层包成 MCP image content，不灌进工具文本。
+    const persisted = this.persistRdpResults(raw, bound.sessionId);
+    const result: any = persisted.result;
+    const imagePaths = persisted.imagePaths;
+    cleanupOldScreenshots(imagePaths);
+
+    const response = { ...result, ok: true, method: normalized, durationMs: Date.now() - startedAt };
+    this.audit(bound, `mcp.rdp.${normalized}`, JSON.stringify(params), JSON.stringify(response ?? {}), Date.now() - startedAt, 'success');
+    return response;
+  }
+
+  /**
+   * 把调用结果里的截图 data URI 落盘并替换成路径。
+   - 顶层 image（screenshot / wait_for）
+   - batch 的 results[*].result.image
+   落盘失败的 data URI 会被剔除，保证 base64 不进审计日志 / HTTP 响应。
+   */
+  private persistRdpResults(raw: any, sessionId: string): { result: any; imagePaths: string[] } {
+    const paths: string[] = [];
+    let result: any = raw;
+    if (!raw || typeof raw !== 'object') return { result, imagePaths: paths };
+
+    if (typeof raw.image === 'string') {
+      const saved = persistScreenshot(raw.image, sessionId);
+      if (saved) {
+        result = { ...raw, image: saved.text, imagePath: saved.file };
+        paths.push(saved.file);
+      } else {
+        result = stripUnsavedImage(raw);
+      }
+    }
+    if (Array.isArray(raw.results)) {
+      result = {
+        ...result,
+        results: raw.results.map((step: any) => {
+          if (!step?.ok || typeof step.result?.image !== 'string') return step;
+          const saved = persistScreenshot(step.result.image, sessionId);
+          if (!saved) return { ...step, result: stripUnsavedImage(step.result) };
+          paths.push(saved.file);
+          return { ...step, result: { ...step.result, image: saved.text, imagePath: saved.file } };
+        }),
+      };
+    }
+    const imagePaths = Array.from(new Set(paths));
+    if (imagePaths.length) result = { ...result, imagePaths };
+    return { result, imagePaths };
+  }
+
   /** 向绑定会话发送 Ctrl+C，中断正在运行的前台命令（同时解除「命令可能仍在运行」的占用状态） */
   interrupt(): void {
     const bound = this.requireBound();
+    if (bound.kind !== 'terminal') throw new Error('当前绑定的是远程桌面，请使用 rdp_key 发送 Ctrl+C');
     this.sshService.writeData(bound.sessionId, '\x03');
     this.pending = false;
     this.audit(bound, 'mcp.session_interrupt', '^C', '', 0, 'success');
@@ -279,6 +460,7 @@ export class McpBridgeService {
    */
   async exec(command: string, timeoutMs?: number): Promise<McpExecResult> {
     const bound = this.requireBound();
+    if (bound.kind !== 'terminal') throw new Error('当前绑定的是远程桌面，请改用 rdp_* 工具或绑定一个终端会话');
     const cmd = String(command || '');
     if (!cmd.trim()) throw new Error('Missing parameter: command');
     if (cmd.length > MAX_COMMAND_LENGTH) {

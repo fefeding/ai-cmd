@@ -12,6 +12,7 @@ An AI-powered web SSH terminal that combines a full-featured terminal emulator w
 - **Language Adaptation**: AI automatically responds in the same language as the user's message. Falls back to the UI locale when the message language is ambiguous.
 - **Script Generation**: For complex multi-step tasks, the agent generates and executes scripts (Bash/Python/PowerShell) instead of running commands one by one.
 - **Cross-Platform Intelligence**: Adapts commands based on target OS — uses `systemctl` on Linux, `launchctl` on macOS, `Get-Service` on Windows.
+- **RDP GUI Control**: the same 12 `rdp_*` tools are available in the in-panel chat and in an editor chat bound with **Add to AI Chat** — screenshot/region crop, click/type/key, clipboard/paste, URL open, upload, batch and stability wait. Screenshots reach the model as images, not base64 text.
 
 ### Skills System
 - **Built-in Skills**: Pre-configured operational playbooks for common tasks:
@@ -273,7 +274,7 @@ Then trigger with `/deploy-my-app` in the chat.
 - [Jump Host Guide](./docs/jump-host.md) — SSH jump host and agent forwarding configuration
 - [Proxy Guide](./docs/proxy.md) — Direct / system / custom proxy configuration for SSH and RDP
 - [Deployment Guide](./docs/deployment.md) — Docker, npm, Electron, and CI/CD deployment
-- [Custom Skills Guide](./docs/skills-guide.md) — How to create and author custom AI skills
+- [Custom Skills Guide](./docs/skills-guide.md) — How to create and author custom AI skills, including RDP GUI playbooks
 
 ## Project Structure
 
@@ -369,6 +370,29 @@ In addition to SSH terminals, this tool supports connecting to Windows via a **g
 **3. Create a connection**: choose "Windows Remote Desktop (RDP)" as the type, fill in host, port (3389), username and password. The domain (for domain accounts; leave blank for local) and screen size (default 1280×800) are in the collapsed **Advanced Options (optional)** section.
 
 **4. Use it**: mouse click/move, full keyboard input (including modifier keys and function keys), and adaptive resolution are supported. The toolbar provides clipboard, upload, download, reconnect, and **fullscreen** buttons (native fullscreen where permitted; a CSS fallback in restricted hosts, and window-level fullscreen in the VSCode extension). If another connection to the same machine takes over the session, the old tab shows a disconnected overlay with a one-click reconnect button.
+
+#### AI chat in the RDP panel
+
+- Click the 🤖 button in the toolbar to open the built-in AI chat; the ⚙️ button in its header opens AI settings (wired up in all three modes: Web, Electron and VSCode extension).
+- Environment info is session-aware: SSH / local sessions keep their own collection logic. An RDP session has no shell of its own, so the server's **local machine environment is never reported as the remote desktop's environment**.
+- Use the **Shell** dropdown at the top of the panel to bind a connected terminal session. The chat then shows that shell's environment (explicitly labeled as possibly a different host from the RDP desktop), and AI command tools run in that shell. To inspect the remote Windows machine, bind an SSH session to that machine.
+- With no shell bound, only the RDP connection details (name / host / username) and an "unknown remote environment" note are shown; use GUI tools such as `rdp_screenshot` to inspect the desktop.
+- Environment info is collected fresh each time the chat opens and is never restored from chat history, so stale or incorrect info is not displayed.
+
+**AI desktop control (built-in chat and editor chat are equivalent)**: the in-panel AI chat and an external editor chat bound with **Add to AI Chat** use the same `rdp_*` tool definitions, the same control channel and the same result summaries. Screenshots are delivered as real images to the model — MCP clients receive MCP image content, the built-in chat attaches them to the next turn (including multiple screenshots from one `rdp_batch`). A `--call` one-shot bridge prints only text and the image path; do not expect the image inline in the terminal.
+
+| Tool | Purpose |
+|---|---|
+| `rdp_screenshot` | Capture the desktop; optional `quality` and `region` crop. Coordinates in a cropped image are relative to the crop origin. |
+| `rdp_wait_for` | Poll screenshots until the screen stabilizes; returns the final image with `stable`, `frames`, `elapsedMs` and a `reason` when it stays animated. Prefer it over a fixed `rdp_wait` + screenshot. |
+| `rdp_click`, `rdp_type`, `rdp_key`, `rdp_scroll` | Mouse and keyboard input; coordinates are desktop pixels from a full screenshot. Use `rdp_type` for short text only. |
+| `rdp_clipboard`, `rdp_paste` | Put text on the remote clipboard; `rdp_paste` also sends `Ctrl+V` in one step. |
+| `rdp_open_url` | Open an `http(s)` URL in the remote browser in one step (clipboard + `Ctrl+L` + paste + Enter). The URL is opened **on the remote machine**, which may reach hosts unreachable from your local computer. |
+| `rdp_upload` | Upload a base64-encoded file through the RDP file channel. |
+| `rdp_batch` | Run up to 20 actions in one call with a total time budget. On failure it returns `ok:false`, `failedIndex` and the results of steps that already ran — those actions already happened on the desktop. |
+| `rdp_wait` | Fixed-duration wait for simple cases. |
+
+`rdp_*` tool names are normalized to unprefixed method names internally, so both `rdp_screenshot` and `screenshot` work over the local bridge. Screenshots are saved to a 0700 directory under the OS temp folder with 0600 file permissions and cleaned up after 30 minutes. Detaching the session invalidates the bridge immediately.
 
 **Text clipboard (live)**: copy text locally, then press `Ctrl/Cmd + V` inside the remote desktop — the **current** local clipboard is pushed into the RDP channel at paste time (not the value from when the connection opened). Text copied on the remote is written back to the local clipboard automatically.
 
