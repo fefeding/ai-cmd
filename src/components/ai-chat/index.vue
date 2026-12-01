@@ -11,7 +11,7 @@
           <button class="ai-tab" :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">
             <i class="bi bi-shield-check"></i> {{ t('audit.title') }}
           </button>
-          <button class="ai-tab" :class="{ active: activeTab === 'monitor' }" @click="activeTab = 'monitor'">
+          <button v-if="SHOW_MONITOR_TAB" class="ai-tab" :class="{ active: activeTab === 'monitor' }" @click="activeTab = 'monitor'">
             <i class="bi bi-activity"></i> {{ t('monitor.title') }}
           </button>
         </div>
@@ -69,28 +69,39 @@
             <span>{{ msg.skillName }}</span>
           </div>
 
-          <!-- Agent 步骤（在文本上方，先执行后结论） -->
+          <!-- Agent 步骤（在文本上方，先执行后结论）。连续工具调用折叠为一行摘要 -->
           <div v-if="msg.agentSteps && msg.agentSteps.length > 0" class="agent-steps">
-            <template v-for="(step, stepIdx) in msg.agentSteps" :key="stepIdx">
+            <template v-for="(block, blockIdx) in stepBlocks(msg)" :key="blockIdx">
               <!-- 思考中 -->
-              <div v-if="step.type === 'thinking'" class="agent-step thinking-step">
+              <div v-if="block.type === 'thinking'" class="agent-step thinking-step">
                 <div class="ai-loading">
                   <span></span><span></span><span></span>
                 </div>
                 <span class="step-label">{{ t('ai.agentThinking') }}</span>
               </div>
-              
-              <!-- 工具调用（默认折叠，紧凑显示） -->
-              <div v-if="step.type === 'tool_call'" class="agent-step tool-call-step">
-                <div class="step-header" @click="toggleStep(step)">
-                  <i :class="step.collapsed ? 'bi bi-chevron-right' : 'bi bi-chevron-down'" class="step-chevron"></i>
-                  <i class="bi bi-terminal step-icon"></i>
-                  <code class="step-cmd">{{ getToolDisplayCmd(step) }}</code>
-                  <i v-if="step.type === 'tool_call' && !step.result && isAgentRunning" class="step-status bi bi-arrow-repeat spin"></i>
-                  <i v-else-if="step.result" :class="step.collapsed ? 'bi bi-check-circle' : 'bi bi-check-circle-fill'" class="step-status"></i>
+
+              <!-- 一组连续工具调用：默认只显示一行语义摘要 -->
+              <div v-else class="agent-step tool-group-step">
+                <div class="step-header" @click="toggleSteps(msg)" :title="t('ai.toolStepsExpand')">
+                  <i :class="msg.stepsExpanded ? 'bi bi-chevron-down' : 'bi bi-chevron-right'" class="step-chevron"></i>
+                  <i class="bi bi-list-check step-icon"></i>
+                  <span class="step-summary">{{ toolGroupSummary(msg) }}</span>
+                  <i v-if="msg.isRunning" class="step-status bi bi-arrow-repeat spin"></i>
+                  <i v-else class="step-status bi bi-check-circle"></i>
                 </div>
-                <div v-if="!step.collapsed && step.result" class="step-result">
-                  <pre>{{ step.result }}</pre>
+                <div v-if="msg.stepsExpanded" class="tool-group-items">
+                  <div v-for="(step, stepIdx) in block.tools" :key="stepIdx" class="agent-step tool-call-step">
+                    <div class="step-header" @click="toggleStep(step)">
+                      <i :class="step.collapsed ? 'bi bi-chevron-right' : 'bi bi-chevron-down'" class="step-chevron"></i>
+                      <i :class="toolStepIcon(step)" class="step-icon"></i>
+                      <span class="step-desc">{{ toolStepLabel(step) }}</span>
+                      <i v-if="!step.result && msg.isRunning" class="step-status bi bi-arrow-repeat spin"></i>
+                      <i v-else-if="step.result" :class="step.collapsed ? 'bi bi-check-circle' : 'bi bi-check-circle-fill'" class="step-status"></i>
+                    </div>
+                    <div v-if="!step.collapsed && step.result" class="step-result">
+                      <pre>{{ step.result }}</pre>
+                    </div>
+                  </div>
                 </div>
               </div>
             </template>
@@ -190,8 +201,8 @@
       <AuditPanel ref="auditPanelRef" />
     </div>
 
-    <!-- 日志监控面板 (Monitor 模式) -->
-    <div v-show="activeTab === 'monitor'" class="ai-audit-wrapper">
+    <!-- 日志监控面板 (Monitor 模式) —— 暂不开放，保留代码便于日后恢复 -->
+    <div v-if="SHOW_MONITOR_TAB" v-show="activeTab === 'monitor'" class="ai-audit-wrapper">
       <LogMonitor ref="logMonitorRef" :sessionId="props.sessionId" :connectionId="props.connectionId" @ws-send="(msg: any) => emit('ws-send', msg)" />
     </div>
 
@@ -300,11 +311,19 @@ interface AgentStep {
   collapsed?: boolean;
 }
 
+/** 步骤展示块：thinking 单独一行，连续 tool_call 合并为一组 */
+interface StepBlock {
+  type: 'thinking' | 'tool_group';
+  tools: AgentStep[];
+}
+
 interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   agentSteps?: AgentStep[];
   isRunning?: boolean;
+  /** 工具调用摘要是否展开（纯 UI 状态，不写入历史） */
+  stepsExpanded?: boolean;
   skillName?: string;
   /** 产生该消息时选中的 Skill ID（用于失败重试） */
   skillId?: string;
@@ -317,6 +336,8 @@ interface ChatMessage {
   isError?: boolean;
 }
 
+/** 内置对话的「监控」tab 暂不开放；改回 true 即可恢复入口与面板（相关逻辑均保留）。 */
+const SHOW_MONITOR_TAB = false;
 const activeTab = ref<'chat' | 'audit' | 'monitor'>('chat');
 const messagesContainer = ref<HTMLElement>();
 const inputRef = ref<HTMLTextAreaElement>();
@@ -581,6 +602,10 @@ function runAgent(message: string, skill?: SkillItem | null) {
   agentStartTime.value = Date.now();
   startElapsedTimer();
   currentAssistantIdx = -1;
+  // 先占位一条空的 AI 回复：后端首帧可能要等很久（建上下文/调用 LLM），
+  // 提前渲染加载动画，让用户在点击发送后立刻看到反馈，后续事件再更新这条消息。
+  ensureAssistantMessage();
+  scrollToBottom();
 
   emit('ws-send', {
     type: 'ai-agent-run',
@@ -997,15 +1022,131 @@ function formatTokens(tokens: number): string {
 /** 当前会话 token 累计（全部消息 tokens 之和，含加载的历史） */
 const sessionTokens = computed(() => messages.value.reduce((sum, m) => sum + (m.tokens || 0), 0));
 
-function getToolDisplayCmd(step: AgentStep): string {
-  if (step.tool === 'execute_command' && step.args?.command) {
-    const cmd = step.args.command;
-    return cmd.length > 40 ? cmd.substring(0, 40) + '...' : cmd;
+/** 连续工具调用合并为一组，避免一条操作占一整行 */
+function stepBlocks(msg: ChatMessage): StepBlock[] {
+  const blocks: StepBlock[] = [];
+  let tools: AgentStep[] = [];
+  const flush = () => {
+    if (tools.length) { blocks.push({ type: 'tool_group', tools }); tools = []; }
+  };
+  for (const step of msg.agentSteps || []) {
+    if (step.type === 'tool_call') {
+      tools.push(step);
+    } else {
+      flush();
+      if (step.type === 'thinking') blocks.push({ type: 'thinking', tools: [] });
+    }
   }
-  if (step.tool === 'read_terminal') {
-    return 'read terminal output';
+  flush();
+  return blocks;
+}
+
+function toggleSteps(msg: ChatMessage) {
+  msg.stepsExpanded = !msg.stepsExpanded;
+}
+
+const TOOL_LABEL_KEYS: Record<string, string> = {
+  rdp_screenshot: 'ai.tool.rdp_screenshot',
+  rdp_click: 'ai.tool.rdp_click',
+  rdp_click_text: 'ai.tool.rdp_click_text',
+  rdp_find_text: 'ai.tool.rdp_find_text',
+  rdp_type: 'ai.tool.rdp_type',
+  rdp_key: 'ai.tool.rdp_key',
+  rdp_scroll: 'ai.tool.rdp_scroll',
+  rdp_clipboard: 'ai.tool.rdp_clipboard',
+  rdp_paste: 'ai.tool.rdp_paste',
+  rdp_upload: 'ai.tool.rdp_upload',
+  rdp_wait: 'ai.tool.rdp_wait',
+  rdp_wait_for: 'ai.tool.rdp_wait_for',
+  rdp_open_url: 'ai.tool.rdp_open_url',
+  rdp_batch: 'ai.tool.rdp_batch',
+  execute_command: 'ai.tool.execute_command',
+  read_terminal: 'ai.tool.read_terminal',
+};
+
+const TOOL_ICONS: Record<string, string> = {
+  rdp_screenshot: 'bi-camera',
+  rdp_click: 'bi-mouse',
+  rdp_click_text: 'bi-mouse',
+  rdp_find_text: 'bi-search',
+  rdp_type: 'bi-keyboard',
+  rdp_key: 'bi-keyboard',
+  rdp_scroll: 'bi-arrow-down-up',
+  rdp_clipboard: 'bi-clipboard',
+  rdp_paste: 'bi-clipboard-check',
+  rdp_upload: 'bi-upload',
+  rdp_wait: 'bi-hourglass-split',
+  rdp_wait_for: 'bi-hourglass-split',
+  rdp_open_url: 'bi-link-45deg',
+  rdp_batch: 'bi-list-check',
+  execute_command: 'bi-terminal',
+  read_terminal: 'bi-card-text',
+};
+
+function toolShortName(step: AgentStep): string {
+  return t(TOOL_LABEL_KEYS[step.tool || ''] || 'ai.tool.unknown');
+}
+
+function toolStepIcon(step: AgentStep): string {
+  return TOOL_ICONS[step.tool || ''] || 'bi-gear';
+}
+
+function shortText(value: any, max = 24): string {
+  const text = typeof value === 'string' ? value : String(value ?? '');
+  return text.length > max ? text.slice(0, max) + '…' : text;
+}
+
+/** 工具调用的语义描述（带关键参数），不再直接显示原始工具名 */
+function toolStepLabel(step: AgentStep): string {
+  const a = step.args || {};
+  const name = toolShortName(step);
+  switch (step.tool) {
+    case 'rdp_screenshot':
+      return a.region ? `${name} · ${t('ai.tool.screenshotRegion')}` : name;
+    case 'rdp_click':
+      return `${t('ai.tool.clickAt', { x: a.x ?? '?', y: a.y ?? '?' })}${a.doubleClick ? ` · ${t('ai.tool.doubleClick')}` : ''}${a.button && a.button !== 'left' ? ` · ${t('ai.tool.withButton', { button: a.button })}` : ''}`;
+    case 'rdp_click_text':
+      return `${t('ai.tool.clickText', { text: shortText(a.text) })}${a.screenshot ? ` · ${t('ai.tool.withScreenshot')}` : ''}`;
+    case 'rdp_find_text':
+      return t('ai.tool.findText', { text: shortText(a.text) });
+    case 'rdp_type':
+      return t('ai.tool.typeText', { text: shortText(a.text) });
+    case 'rdp_paste':
+      return t('ai.tool.pasteText', { text: shortText(a.text) });
+    case 'rdp_clipboard':
+      return t('ai.tool.clipboardText', { text: shortText(a.text) });
+    case 'rdp_key': {
+      const mods = Array.isArray(a.modifiers) && a.modifiers.length ? `${a.modifiers.join('+')}+` : '';
+      return t('ai.tool.keyPress', { key: `${mods}${a.key || '?'}` });
+    }
+    case 'rdp_scroll':
+      return t('ai.tool.scrollBy', { delta: a.deltaY ?? a.deltaX ?? 0 });
+    case 'rdp_upload':
+      return t('ai.tool.uploadFile', { name: shortText(a.name, 32) });
+    case 'rdp_wait':
+      return t('ai.tool.waitMs', { ms: a.ms ?? '?' });
+    case 'rdp_wait_for':
+      return t('ai.tool.waitForMs', { ms: a.timeoutMs || 8000 });
+    case 'rdp_open_url':
+      return t('ai.tool.openUrl', { url: shortText(a.url, 40) });
+    case 'rdp_batch':
+      return t('ai.tool.batchCount', { count: Array.isArray(a.steps) ? a.steps.length : 0 });
+    case 'execute_command':
+      return t('ai.tool.runCommand', { command: shortText(a.command, 40) });
+    default:
+      return name;
   }
-  return step.tool || 'unknown';
+}
+
+/** 摘要行：操作数量 + 前几种语义名称 */
+function toolGroupSummary(msg: ChatMessage): string {
+  const tools = (msg.agentSteps || []).filter(s => s.type === 'tool_call');
+  const unique = Array.from(new Set(tools.map(toolShortName)));
+  const shown = unique.slice(0, 3);
+  const names = shown.length
+    ? t('ai.toolStepsNames', { names: shown.join(' · ') + (unique.length > shown.length ? '…' : '') })
+    : '';
+  return t('ai.toolStepsSummary', { count: tools.length, names });
 }
 
 // Markdown 渲染
@@ -1372,6 +1513,21 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   overflow: hidden;
 }
 
+.tool-group-step {
+  background: var(--bg-recess-soft);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.tool-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px 6px 14px;
+  border-left: 1px solid rgb(var(--overlay-rgb) / 8%);
+  margin-left: 12px;
+}
+.tool-group-items .tool-call-step { background: rgb(var(--overlay-rgb) / 3%); }
+
 .step-header {
   display: flex;
   align-items: center;
@@ -1385,6 +1541,16 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
 .step-chevron { color: var(--text-secondary); font-size: 10px; width: 10px; }
 .step-icon { color: var(--success); font-size: 11px; }
 .step-label { color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+.step-summary,
+.step-desc {
+  color: var(--text-primary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.step-summary { color: var(--text-secondary); }
 .step-cmd {
   color: var(--accent);
   font-family: 'JetBrains Mono', monospace;

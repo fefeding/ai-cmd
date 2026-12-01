@@ -13,6 +13,8 @@ export type RdpMethod =
   | 'key'
   | 'scroll'
   | 'clipboard'
+  | 'read_clipboard'
+  | 'copy_text'
   | 'upload'
   | 'wait'
   | 'open_url'
@@ -156,6 +158,36 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
       additionalProperties: false,
     },
     annotations: guiIdempotent,
+  },
+  {
+    name: 'rdp_read_clipboard',
+    method: 'read_clipboard',
+    description:
+      'Read the current text from the remote desktop clipboard (synced locally on copy). ' +
+      'Returns the text so it can be used as tool output — far cheaper than OCR/vision for reading labels, amounts and lists.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: readonly,
+  },
+  {
+    name: 'rdp_copy_text',
+    method: 'copy_text',
+    description:
+      'Select all (Ctrl+A), copy (Ctrl+C) and read the clipboard text in one call — ' +
+      'the fastest way to read the text content of the focused window/document. ' +
+      'Use this INSTEAD of screenshot+vision whenever you need to read text. ' +
+      'Optional selector runs a click on given x/y first (e.g. a text field) before selecting all.',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'integer', description: 'Optional: click here first to focus the target control.' },
+        y: { type: 'integer', description: 'Optional: click here first to focus the target control.' },
+        selectAll: { type: 'boolean', description: 'Send Ctrl+A before Ctrl+C. Default true.' },
+        maxChars: { type: 'integer', minimum: 1, description: 'Truncate result to this many characters. Default 8000.' },
+      },
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+    timeoutMs: 20000,
   },
   {
     name: 'rdp_upload',
@@ -336,7 +368,7 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
 
 /** 会在浏览器端执行的原子方法（RdpControlService 直接转发） */
 export const RDP_PRIMITIVE_METHODS: RdpMethod[] = [
-  'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'upload', 'wait',
+  'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'read_clipboard', 'upload', 'wait',
 ];
 
 export const RDP_METHODS: RdpMethod[] = RDP_TOOLS.map((tool) => tool.method);
@@ -410,6 +442,11 @@ export function summarizeRdpResult(method: RdpMethod, result: any, imageNote?: s
       ? ` region=${JSON.stringify((result as any).region)}; coordinates in this image are relative to the region origin`
       : '';
     return `Screenshot captured: ${size}${flag}${region}.${note}`;
+  }
+  if (method === 'read_clipboard' || method === 'copy_text') {
+    const text = String(result?.text ?? '');
+    const truncated = result?.truncated ? ' [truncated]' : '';
+    return `${method}: ${text ? `\n${text}` : '(empty clipboard)'}${truncated}${note ? `\n${note}` : ''}`;
   }
   if (method === 'find_text') {
     const matches: any[] = Array.isArray(result?.matches) ? result.matches : [];

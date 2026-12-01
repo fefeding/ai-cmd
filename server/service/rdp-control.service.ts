@@ -204,6 +204,8 @@ export class RdpControlService {
         return this.paste(sessionId, params, budget) as Promise<T>;
       case 'click':
         return this.clickWithScreenshot(sessionId, params, budget) as Promise<T>;
+      case 'copy_text':
+        return this.copyText(sessionId, params, budget) as Promise<T>;
       case 'find_text':
         return this.findText(sessionId, params, budget) as Promise<T>;
       case 'click_text':
@@ -296,6 +298,27 @@ export class RdpControlService {
     if (screenshotRegion != null) screenshotParams.region = screenshotRegion;
     const shot = await this.callPrimitive(sessionId, 'screenshot', screenshotParams, budget);
     return { ...clicked, image: shot?.image, width: shot?.width, height: shot?.height, region: shot?.region };
+  }
+
+  /**
+   * 一次调用完成「可选点击聚焦 → Ctrl+A → Ctrl+C → 读取剪贴板」。
+   * 这是读文本最省 token 的路径：返回纯文本而非一张图片。
+   */
+  private async copyText(sessionId: string, params: Record<string, any>, budget: Budget): Promise<any> {
+    if (params?.x != null && params?.y != null) {
+      await this.callPrimitive(sessionId, 'click', { x: params.x, y: params.y }, budget);
+      await this.pause(sessionId, budget, 80);
+    }
+    if (params?.selectAll !== false) {
+      await this.callPrimitive(sessionId, 'key', { key: 'a', modifiers: ['ctrl'] }, budget);
+      await this.pause(sessionId, budget, 60);
+    }
+    await this.callPrimitive(sessionId, 'key', { key: 'c', modifiers: ['ctrl'] }, budget);
+    await this.pause(sessionId, budget, 150);
+    const clip = await this.callPrimitive(sessionId, 'read_clipboard', {}, budget);
+    const maxChars = clampInt(params?.maxChars, 1, 100000, 8000);
+    const full = String(clip?.text || '');
+    return { text: full.slice(0, maxChars), truncated: full.length > maxChars, length: full.length };
   }
 
   /** 截图 + LLM 视觉定位，返回绝对桌面坐标；region 限定时把截图内坐标平移回桌面坐标。 */

@@ -651,6 +651,13 @@ async function executeRdpControl(id: string, method: string, params: any) {
         result = { clipboardUpdated: true };
         break;
       }
+      case 'read_clipboard': {
+        // 远程 Ctrl+C 会通过剪贴板通道同步到本地；缓存可能异步更新，先刷新再读。
+        refreshClipboardCache();
+        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        result = { text: cachedClipboardText || '' };
+        break;
+      }
       case 'upload': {
         const name = String(params.name || 'ai-upload.txt');
         const raw = String(params.dataBase64 || '');
