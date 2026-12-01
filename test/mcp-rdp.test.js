@@ -526,12 +526,13 @@ test('rdp_find_text / rdp_click_text：视觉定位 + 坐标平移 + 点击', as
     return [{ text: '我的', x: 30, y: 40, bbox: { x: 10, y: 20, width: 40, height: 40 }, confidence: 0.95 }];
   });
   const { sent } = fakePeer(service, 'loc', (method) => {
+    if (method === 'ocr_find') return { ok: false, error: 'Unknown RDP control method: ocr_find' };
     if (method === 'screenshot') return { result: { image: 'data:image/jpeg;base64,AAA', width: 500, height: 400 } };
     if (method === 'click') return { result: { clicked: true } };
   });
 
   const found = await service.call('loc', 'find_text', {
-    text: '我的', region: { x: 100, y: 200, width: 500, height: 400 },
+    text: '我的', region: { x: 100, y: 200, width: 500, height: 400 }, ocrTimeoutMs: 1000,
   });
   assert.equal(found.ok, true);
   assert.deepEqual(found.matches[0], {
@@ -540,14 +541,49 @@ test('rdp_find_text / rdp_click_text：视觉定位 + 坐标平移 + 点击', as
   });
 
   sent.length = 0;
-  const clicked = await service.call('loc', 'rdp_click_text', { text: '我的', screenshot: false });
-  assert.deepEqual(sent.map((m) => m.method), ['screenshot', 'click']);
-  assert.equal(sent[1].params.x, 30, 'click_text 应点击视觉定位返回的绝对坐标');
+  const clicked = await service.call('loc', 'rdp_click_text', { text: '我的', screenshot: false, ocrTimeoutMs: 1000 });
+  assert.deepEqual(sent.map((m) => m.method), ['ocr_find', 'screenshot', 'click']);
+  assert.equal(sent.at(-1).params.x, 30, 'click_text 应点击视觉定位返回的绝对坐标');
   assert.equal(clicked.located.text, '我的');
 
   service.setVisionLocator(undefined);
-  const unavailable = await service.call('loc', 'find_text', { text: 'x' }).catch((e) => e);
-  assert.match(unavailable.message, /vision-capable LLM/);
+  const unavailable = await service.call('loc', 'find_text', { text: 'x', ocrTimeoutMs: 1000 }).catch((e) => e);
+  assert.match(unavailable.message, /OCR or a vision-capable LLM/);
+});
+
+test('find_text OCR 快速路径：命中时不调用 LLM 视觉，方法标记为 ocr', async () => {
+  const service = new RdpControlService();
+  let visionCalls = 0;
+  service.setVisionLocator(async () => { visionCalls++; return []; });
+  const { sent } = fakePeer(service, 'ocr', (method) => {
+    if (method === 'ocr_find') return {
+      result: {
+        available: true,
+        words: [{
+          text: '我的', x: 50, y: 60, width: 40, height: 20, confidence: 92,
+          bbox: { x: 30, y: 50, width: 40, height: 20 },
+        }],
+      },
+    };
+    if (method === 'click') return { result: { clicked: true } };
+  });
+
+  const found = await service.call('ocr', 'find_text', { text: '我的' });
+  assert.equal(found.ok, true);
+  assert.equal(found.method, 'ocr');
+  assert.equal(found.count, 1);
+  assert.deepEqual(found.matches[0], {
+    text: '我的', x: 50, y: 60,
+    bbox: { x: 30, y: 50, width: 40, height: 20 }, confidence: 92,
+  });
+  assert.equal(visionCalls, 0, 'OCR 命中不应调用 LLM 视觉');
+  assert.deepEqual(sent.map((m) => m.method), ['ocr_find'], 'OCR 命中不应再截图');
+
+  sent.length = 0;
+  const clicked = await service.call('ocr', 'click_text', { text: '我的' });
+  assert.deepEqual(sent.map((m) => m.method), ['ocr_find', 'click'], 'OCR 命中后直接点击');
+  assert.equal(sent[1].params.x, 50);
+  assert.equal(visionCalls, 0);
 });
 
 test('摘要文本：find_text 列坐标，click_text 给出点击结果', () => {

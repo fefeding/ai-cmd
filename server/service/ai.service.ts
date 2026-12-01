@@ -195,7 +195,7 @@ Desktop working rules:
 6. To open a web page use rdp_open_url (one call: clipboard + Ctrl+L + paste + Enter). Never type URLs character by character.
 7. For long text, scripts or non-ASCII input use rdp_paste (clipboard + Ctrl+V). Use rdp_type only for short ASCII text and rdp_key for Enter / Escape / Tab / shortcuts.
 8. MANDATORY: for any multi-step GUI flow (click → wait → click → type → Enter), use a single rdp_batch call with all steps; do NOT issue one tool call per step. If it returns ok=false, read failedIndex and results: steps before failedIndex already happened on the remote desktop — do not blindly rerun the whole batch.
-9. Use rdp_screenshot's region parameter to zoom into small text (e.g. tickers, table cells) instead of reading a full-screen image; better still, use rdp_copy_text first.
+9. IMAGE COST: screenshots are expensive in tokens. Use rdp_screenshot with dedupe=true for "observe" checks — if the screen has not changed, no image is attached and you should continue using the last screenshot. When a screenshot reports a diffRegion, use that region with rdp_screenshot's region parameter to zoom in instead of pulling another full-screen image. For small text prefer rdp_copy_text; use region crops only when text cannot be copied.
 10. Desktop navigation strategy (generic, applies to any app): desktop applications usually expose a global search box in the top bar — prefer typing what you need there over drilling through menus. Do NOT assume mobile-app navigation paths ("Me → Services → …") exist on the desktop version. If one entrance fails, try the search box before clicking through more menus. Never repeat an identical screenshot/wait more than twice — change approach or report what you found.
 11. Persistence: keep working until the user's goal is achieved or you hit a genuine blocker (login requiring the user's phone, missing credentials). Do not stop just because one path failed. If you do hit a blocker, state exactly what is needed from the user.
 12. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
@@ -233,7 +233,7 @@ export class AIService {
   /** 工具执行后待附加到下一轮 LLM 输入的截图队列（sessionId -> data URI 列表；batch 可能产生多张） */
   private pendingRdpImages = new Map<string, string[]>();
   /** 单轮最多附加的截图数，避免 rdp_batch 把上下文撑爆 */
-  private readonly MAX_PENDING_RDP_IMAGES = 4;
+  private readonly MAX_PENDING_RDP_IMAGES = 2;
   private readonly MAX_MESSAGES = 200;
   private readonly MAX_AGENT_ITERATIONS = 60;
   /** 触顶后自动续跑次数上限，防止任务在无法完成时无限循环 */

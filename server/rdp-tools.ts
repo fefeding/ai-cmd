@@ -22,7 +22,8 @@ export type RdpMethod =
   | 'batch'
   | 'wait_for'
   | 'find_text'
-  | 'click_text';
+  | 'click_text'
+  | 'ocr_find';
 
 export interface RdpToolDefinition {
   /** 暴露给 AI 的工具名，带 rdp_ 前缀 */
@@ -52,6 +53,13 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
       type: 'object',
       properties: {
         quality: { type: 'number', minimum: 0.1, maximum: 1, description: 'JPEG quality, default 0.7.' },
+        dedupe: {
+          type: 'boolean',
+          description:
+            'Skip the image when the screen is pixel-identical to the last delivered screenshot ' +
+            '(saves image tokens). When changed, includes diffRegion — the bounding box of what changed, in desktop pixels. ' +
+            'Do NOT use for screen-stability polling (wait_for handles that).',
+        },
         region: {
           type: 'object',
           description: 'Optional crop in desktop pixels (coordinates from a full screenshot).',
@@ -279,6 +287,7 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
     method: 'find_text',
     description:
       'Locate a piece of text on the remote desktop by OCR/vision and return its center coordinates and bounding box. ' +
+      'Uses fast client-side OCR first (zero LLM round-trip), falling back to LLM vision only on miss. ' +
       'Use this when you know WHAT to click but not where — e.g. a button label, menu item or tab name. ' +
       'Coordinates are in desktop pixels (absolute), so they can be passed straight to rdp_click. ' +
       'If region is given, the search is limited to that desktop-pixel rectangle and returned coordinates are still absolute.',
@@ -287,6 +296,8 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
       properties: {
         text: { type: 'string', description: 'The text to find (exact or approximate; Chinese and English both supported).' },
         index: { type: 'integer', minimum: 0, description: 'Which match to return when several exist. Default 0.' },
+        ocr: { type: 'boolean', description: 'Use client-side OCR first (default true). Set false to force LLM vision.' },
+        ocrTimeoutMs: { type: 'integer', minimum: 1000, description: 'OCR timeout in ms (default 8000).' },
         region: {
           type: 'object',
           description: 'Optional search area in desktop pixels.',
@@ -311,6 +322,7 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
     method: 'click_text',
     description:
       'Find text on screen with OCR/vision and click its center in one call — fuses "locate + click + observe" into a single tool call. ' +
+      'Uses fast client-side OCR first, falling back to LLM vision on miss. ' +
       'Prefer this over manually reading coordinates from a screenshot when the target has a visible label. ' +
       'Set screenshot=true to include a follow-up screenshot in the result.',
     parameters: {
@@ -318,6 +330,8 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
       properties: {
         text: { type: 'string', description: 'The text label to click.' },
         index: { type: 'integer', minimum: 0, description: 'Which match to click when several exist. Default 0.' },
+        ocr: { type: 'boolean', description: 'Use client-side OCR first (default true). Set false to force LLM vision.' },
+        ocrTimeoutMs: { type: 'integer', minimum: 1000, description: 'OCR timeout in ms (default 8000).' },
         region: {
           type: 'object',
           description: 'Optional search area in desktop pixels.',
@@ -368,17 +382,21 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
 
 /** 会在浏览器端执行的原子方法（RdpControlService 直接转发） */
 export const RDP_PRIMITIVE_METHODS: RdpMethod[] = [
-  'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'read_clipboard', 'upload', 'wait',
+  'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'read_clipboard', 'upload', 'wait', 'ocr_find',
 ];
 
 export const RDP_METHODS: RdpMethod[] = RDP_TOOLS.map((tool) => tool.method);
+
+/** 仅内部使用的方法：不暴露给 AI 工具列表，但控制通道要能识别。 */
+const INTERNAL_METHODS: RdpMethod[] = ['ocr_find'];
+const ALL_METHODS: RdpMethod[] = [...RDP_METHODS, ...INTERNAL_METHODS];
 
 /** 接受 `rdp_screenshot` 和 `screenshot` 两种写法，其它一律拒绝。 */
 export function normalizeRdpMethod(input: unknown): RdpMethod | undefined {
   if (typeof input !== 'string') return undefined;
   let value = input.trim();
   if (value.startsWith('rdp_')) value = value.slice(4);
-  return (RDP_METHODS as string[]).includes(value) ? (value as RdpMethod) : undefined;
+  return (ALL_METHODS as string[]).includes(value) ? (value as RdpMethod) : undefined;
 }
 
 export function isRdpToolName(input: unknown): boolean {
@@ -441,7 +459,13 @@ export function summarizeRdpResult(method: RdpMethod, result: any, imageNote?: s
     const region = result?.width && result?.height && (result as any).region
       ? ` region=${JSON.stringify((result as any).region)}; coordinates in this image are relative to the region origin`
       : '';
-    return `Screenshot captured: ${size}${flag}${region}.${note}`;
+    if (method === 'screenshot' && result?.unchanged) {
+      return `Screenshot: screen unchanged since last delivered screenshot — no image attached; the previous screenshot still reflects the current screen.${note}`;
+    }
+    const diff = method === 'screenshot' && (result as any).diffRegion
+      ? ` changed region=${JSON.stringify((result as any).diffRegion)} (desktop pixels); use rdp_screenshot with this region to inspect details cheaply`
+      : '';
+    return `Screenshot captured: ${size}${flag}${region}${diff}.${note}`;
   }
   if (method === 'read_clipboard' || method === 'copy_text') {
     const text = String(result?.text ?? '');
@@ -456,7 +480,8 @@ export function summarizeRdpResult(method: RdpMethod, result: any, imageNote?: s
     const lines = matches.map((m, i) =>
       `  [${i}] "${m.text}" center=(${m.x},${m.y}) bbox=(${m.bbox?.x},${m.bbox?.y},${m.bbox?.width},${m.bbox?.height})${m.confidence != null ? ` conf=${m.confidence}` : ''}`
     );
-    return `find_text found ${matches.length} match(es) for "${result.text}" (coordinates are absolute desktop pixels):\n${lines.join('\n')}${note ? `\n${note}` : ''}`;
+    const via = result?.method === 'ocr' ? ' via client OCR' : '';
+    return `find_text found ${matches.length} match(es) for "${result.text}"${via} (coordinates are absolute desktop pixels):\n${lines.join('\n')}${note ? `\n${note}` : ''}`;
   }
   if (method === 'click_text') {
     const located = result?.located || {};

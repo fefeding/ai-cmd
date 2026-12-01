@@ -321,13 +321,54 @@ export class RdpControlService {
     return { text: full.slice(0, maxChars), truncated: full.length > maxChars, length: full.length };
   }
 
-  /** 截图 + LLM 视觉定位，返回绝对桌面坐标；region 限定时把截图内坐标平移回桌面坐标。 */
+  /**
+   * 文字定位：优先走客户端 OCR（零 LLM 往返），未命中/不可用时回退 LLM 视觉。
+   * region 限定时把截图内坐标平移回桌面坐标。
+   */
   private async findText(sessionId: string, params: Record<string, any>, budget: Budget): Promise<any> {
-    if (!this.visionLocator) throw new Error('rdp_find_text requires a vision-capable LLM; none is configured');
     const text = String(params?.text || '').trim();
     if (!text) throw new Error('rdp_find_text requires a non-empty text');
     const index = clampInt(params?.index, 0, 50, 0);
     const region = params?.region;
+    const ocrTimeout = clampInt(params?.ocrTimeoutMs, 1000, 20000, 8000);
+
+    // ---- 快速路径：客户端 OCR ----
+    if (params?.ocr !== false) {
+      try {
+        const ocrBudget = budget.slice(Math.min(ocrTimeout + 2000, 20000));
+        const ocr = await this.callPrimitive(sessionId, 'ocr_find', {
+          text,
+          region,
+          quality: 0.9,
+          timeoutMs: ocrTimeout,
+        }, ocrBudget);
+        if (ocr?.available && Array.isArray(ocr.words) && ocr.words.length) {
+          const matches = ocr.words.map((w: any) => ({
+            text: w.text || text,
+            x: Math.round(w.x),
+            y: Math.round(w.y),
+            bbox: {
+              x: Math.round(w.bbox?.x ?? (w.x - Math.round((w.width || 10) / 2))),
+              y: Math.round(w.bbox?.y ?? (w.y - Math.round((w.height || 10) / 2))),
+              width: Math.round(w.width || 10),
+              height: Math.round(w.height || 10),
+            },
+            confidence: w.confidence,
+          }));
+          return {
+            ok: true,
+            text,
+            index,
+            count: matches.length,
+            matches,
+            method: 'ocr',
+          };
+        }
+      } catch { /* OCR 不可用或失败：回退 LLM */ }
+    }
+
+    // ---- 回退路径：LLM 视觉定位 ----
+    if (!this.visionLocator) throw new Error('rdp_find_text requires OCR or a vision-capable LLM; neither is available');
     const screenshotParams: Record<string, any> = { quality: 0.9 };
     if (region) screenshotParams.region = region;
     const shot = await this.callPrimitive(sessionId, 'screenshot', screenshotParams, budget);

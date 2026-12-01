@@ -101,6 +101,7 @@ import {
 } from '@/utils/vscode-mcp';
 import { connectWithTunnelCapture } from '@/utils/rdp-ws-capture';
 import { readClipboard, writeClipboard } from '@/utils/vscode-clipboard';
+import { ocrFindText } from '@/utils/rdp-ocr';
 import { isVscodeThemeHost } from '@/utils/vscode-theme';
 import type { ConnectionEntity } from '@/typings/connection';
 
@@ -432,17 +433,87 @@ function handleAIChannelMessage(msg: any) {
 }
 
 interface ScreenshotRegion { x: number; y: number; width: number; height: number }
-interface ScreenshotFrame { image: string; width: number; height: number }
+interface ScreenshotFrame {
+  image: string;
+  width: number;
+  height: number;
+  /** dedupe=true 且画面与上次交付一致时为 true，image 为空字符串 */
+  unchanged?: boolean;
+  /** dedupe=true 且画面变化时，变化区域的桌面像素 bbox */
+  diffRegion?: ScreenshotRegion | null;
+}
+
+// ===== 截图帧指纹：低分辨率灰度采样，用于帧去重与变化区域检测 =====
+// 只在客户端做，不产生任何 token；全屏 1280x800 缩到 32x20 = 640 字节。
+const FRAME_SIG_W = 32;
+const FRAME_SIG_H = 20;
+let frameSigCanvas: HTMLCanvasElement | undefined;
+/** 最近一次「交付给 AI 的截图」指纹；去重只跟已交付的帧比，避免中间态误判 */
+let deliveredFrameSig: Uint8Array | undefined;
+
+function computeFrameSig(source: HTMLCanvasElement): Uint8Array | undefined {
+  try {
+    if (!frameSigCanvas) {
+      frameSigCanvas = document.createElement('canvas');
+      frameSigCanvas.width = FRAME_SIG_W;
+      frameSigCanvas.height = FRAME_SIG_H;
+    }
+    const ctx = frameSigCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return undefined;
+    ctx.drawImage(source, 0, 0, FRAME_SIG_W, FRAME_SIG_H);
+    const data = ctx.getImageData(0, 0, FRAME_SIG_W, FRAME_SIG_H).data;
+    const sig = new Uint8Array(FRAME_SIG_W * FRAME_SIG_H);
+    for (let i = 0; i < sig.length; i++) {
+      const p = i * 4;
+      sig[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+    }
+    return sig;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 比较两帧指纹：全等返回 null；否则返回变化区域的桌面像素 bbox。 */
+function frameDiff(prev: Uint8Array, next: Uint8Array, width: number, height: number): ScreenshotRegion | null {
+  if (prev.length !== next.length) return { x: 0, y: 0, width, height };
+  let minX = FRAME_SIG_W, minY = FRAME_SIG_H, maxX = -1, maxY = -1;
+  const THRESHOLD = 12; // 灰度差阈值，忽略光标闪烁与 JPEG 抖动
+  for (let i = 0; i < next.length; i++) {
+    if (Math.abs(prev[i] - next[i]) <= THRESHOLD) continue;
+    const x = i % FRAME_SIG_W;
+    const y = Math.floor(i / FRAME_SIG_W);
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  if (maxX < 0) return null;
+  // 缩略坐标回填到桌面像素，并向外扩一格避免边界裁切
+  const x = Math.max(0, Math.floor((minX / FRAME_SIG_W) * width) - 16);
+  const y = Math.max(0, Math.floor((minY / FRAME_SIG_H) * height) - 16);
+  const x2 = Math.min(width, Math.ceil(((maxX + 1) / FRAME_SIG_W) * width) + 16);
+  const y2 = Math.min(height, Math.ceil(((maxY + 1) / FRAME_SIG_H) * height) + 16);
+  return { x, y, width: Math.max(1, x2 - x), height: Math.max(1, y2 - y) };
+}
 
 /**
  * 抓取当前桌面画面：region 为空时返回整屏（坐标与 canvas 原始像素 1:1），
  * 否则裁剪出一块（返回的 width/height 是裁剪后尺寸，供调用方换算坐标）。
+ *
+ * dedupe=true 时附带帧指纹比对结果：
+ *  - unchanged=true 且无 image：画面与上次交付完全一致，调用方不应把图片送给 AI；
+ *  - diffRegion：变化区域的桌面像素 bbox，供 AI 决定是否用 region 细看。
  */
-function captureScreenshotFrame(quality?: number, region?: ScreenshotRegion): ScreenshotFrame | undefined {
+function captureScreenshotFrame(
+  quality?: number,
+  region?: ScreenshotRegion,
+  dedupe?: boolean,
+): ScreenshotFrame | undefined {
   const canvas = canvasEl.value;
   if (!canvas || !canvas.width || !canvas.height) return undefined;
   try {
-    const q = Math.min(1, Math.max(0.1, Number(quality) || 0.7));
+    // 默认 0.6：视觉信息足够布局/图标识别，图片 token 比 0.7 更低。
+    const q = Math.min(1, Math.max(0.1, Number(quality) || 0.6));
     let source: HTMLCanvasElement = canvas;
     let width = canvas.width;
     let height = canvas.height;
@@ -457,7 +528,24 @@ function captureScreenshotFrame(quality?: number, region?: ScreenshotRegion): Sc
       crop.getContext('2d')?.drawImage(canvas, x, y, width, height, 0, 0, width, height);
       source = crop;
     }
-    return { image: source.toDataURL('image/jpeg', q), width, height };
+    const frame: ScreenshotFrame = { image: source.toDataURL('image/jpeg', q), width, height };
+    if (dedupe) {
+      const sig = computeFrameSig(source);
+      if (sig && deliveredFrameSig) {
+        const diff = frameDiff(deliveredFrameSig, sig, width, height);
+        if (!diff) {
+          frame.image = ''; // 未变化：不交付图片，省掉图片 token
+          frame.unchanged = true;
+          frame.diffRegion = null;
+          return frame;
+        }
+        frame.diffRegion = region
+          ? { x: diff.x + region.x, y: diff.y + region.y, width: diff.width, height: diff.height }
+          : diff;
+      }
+      if (sig) deliveredFrameSig = sig;
+    }
+    return frame;
   } catch {
     return undefined;
   }
@@ -576,7 +664,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
     let result: any;
     switch (method) {
       case 'screenshot': {
-        const shot = captureScreenshotFrame(params.quality, params.region);
+        const shot = captureScreenshotFrame(params.quality, params.region, params.dedupe === true);
         // 裁剪时把实际 region 回传：模型据此把图内坐标换算回桌面坐标
         const region = params.region && shot
           ? {
@@ -586,7 +674,14 @@ async function executeRdpControl(id: string, method: string, params: any) {
               height: shot.height,
             }
           : undefined;
-        result = { image: shot?.image, width: shot?.width ?? canvasEl.value?.width, height: shot?.height ?? canvasEl.value?.height, ...(region ? { region } : {}) };
+        result = {
+          image: shot?.image,
+          width: shot?.width ?? canvasEl.value?.width,
+          height: shot?.height ?? canvasEl.value?.height,
+          ...(region ? { region } : {}),
+          ...(shot?.unchanged ? { unchanged: true } : {}),
+          ...(shot?.diffRegion ? { diffRegion: shot.diffRegion } : {}),
+        };
         break;
       }
       case 'click': {
@@ -656,6 +751,25 @@ async function executeRdpControl(id: string, method: string, params: any) {
         refreshClipboardCache();
         await new Promise<void>((resolve) => setTimeout(resolve, 60));
         result = { text: cachedClipboardText || '' };
+        break;
+      }
+      case 'ocr_find': {
+        // 客户端 OCR：优先对指定区域识别，省去整屏识别的噪声与耗时
+        const shot = captureScreenshotFrame(params.quality || 0.9, params.region);
+        if (!shot?.image) throw new Error('OCR could not capture the screen');
+        const ocr = await ocrFindText(shot.image, String(params.text || ''), Number(params.timeoutMs) || 8000);
+        const region = params.region;
+        const offsetX = region ? Math.max(0, Math.round(Number(region.x) || 0)) : 0;
+        const offsetY = region ? Math.max(0, Math.round(Number(region.y) || 0)) : 0;
+        result = {
+          ...ocr,
+          words: ocr.words.map((w) => ({
+            ...w,
+            x: w.x + offsetX,
+            y: w.y + offsetY,
+            bbox: { x: w.x - Math.round(w.width / 2) + offsetX, y: w.y - Math.round(w.height / 2) + offsetY, width: w.width, height: w.height },
+          })),
+        };
         break;
       }
       case 'upload': {

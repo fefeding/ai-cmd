@@ -374,15 +374,18 @@ AI Agent 自动检测目标操作系统并选择合适的命令。
 
 | 工具 | 用途 |
 |---|---|
-| `rdp_screenshot` | 截取桌面；支持 `quality` 与 `region` 裁剪。裁剪图的坐标以裁剪区域左上角为原点。 |
+| `rdp_screenshot` | 截取桌面（默认 JPEG 质量 0.6）；支持 `quality` 与 `region` 裁剪。裁剪图的坐标以裁剪区域左上角为原点。传 `dedupe:true` 启用帧去重：画面与上次交付完全一致时不返回图片（省图片 token），变化时附 `diffRegion`（变化区域的桌面像素 bbox），可用它作为下次 `region` 细看的范围。 |
 | `rdp_wait_for` | 轮询截图直到画面稳定，返回最后一帧及 `stable`、`frames`、`elapsedMs`；画面持续动画时附 `reason`，应视为“已加载但动画中”，不要反复重试。优先用它替代固定 `rdp_wait` + 截图。 |
 | `rdp_click`、`rdp_type`、`rdp_key`、`rdp_scroll` | 鼠标与键盘输入；坐标来自整屏截图的桌面像素。`rdp_type` 仅适合短文本。`rdp_click` 传 `screenshot:true` 可在点击后直接附带截图（配合 `screenshotRegion` 放大局部），把“点击 + 观察”合成一次调用。 |
-| `rdp_find_text`、`rdp_click_text` | 按可见文字定位控件：`find_text` 返回绝对桌面坐标与 bbox，`click_text` 一步完成“定位 + 点击 + 可选截图”。复用已配置的多模态模型做视觉定位，无需额外 OCR 依赖；未配置 API Key 时给出明确提示。 |
+| `rdp_find_text`、`rdp_click_text` | 按可见文字定位控件：`find_text` 返回绝对桌面坐标与 bbox，`click_text` 一步完成“定位 + 点击 + 可选截图”。**优先走客户端 OCR**（tesseract.js 本地识别，零 LLM 往返），未命中或不可用时回退已配置的多模态模型；可用 `ocr:false` 强制走 LLM、`ocrTimeoutMs` 控制 OCR 超时。 |
+| `rdp_read_clipboard`、`rdp_copy_text` | **读取文本的首选路径**：`read_clipboard` 读远程剪贴板文本；`copy_text` 一步完成“可选点击聚焦 → Ctrl+A → Ctrl+C → 读文本”。读金额、标签、列表、表格内容时优先用它们，而不是截图识别——文本几乎不占 token，图片要占数百到数千。 |
 | `rdp_clipboard`、`rdp_paste` | 写入远程剪贴板；`rdp_paste` 一步完成剪贴板 + `Ctrl+V`。 |
 | `rdp_open_url` | 一步在远程浏览器打开 `http(s)` 网址（剪贴板 + `Ctrl+L` + 粘贴 + 回车）。网址是在**远程机器上**打开的，可访问本机无法访问的内网地址。 |
 | `rdp_upload` | 通过 RDP 文件通道上传 base64 编码的文件。 |
 | `rdp_batch` | 一次调用顺序执行最多 20 个动作，超时是整批总预算。失败时返回 `ok:false`、`failedIndex` 及已执行步骤的结果——这些动作已经真实发生在远程桌面上。 |
 | `rdp_wait` | 简单场景下的固定时长等待。 |
+
+**图片 token 优化**：提示词会引导 Agent「文本优先」——读文字用 `copy_text` / `read_clipboard`，截图只用于布局与图标；观察画面用 `rdp_screenshot dedupe=true`（画面未变则无图附上），发现 `diffRegion` 后用 `region` 细看而非再拉整屏；每轮最多附带 2 张截图（原为 4 张）。`find_text` 先走客户端 OCR，失败才用 LLM 视觉。
 
 **Agent 执行预算**：内置对话的单轮预算为 60 次迭代（消息窗口 200 条）。接近上限时会通过 `steer` 注入效率提示（优先 `rdp_batch` / `click_text`、用顶部搜索框而非层层菜单、不要重复截图）；若仍触顶且任务未完成，会自动清理强制总结并续跑最多 2 次，仍无法完成时才停止并说明原因。用户随时可点「停止」中断。
 

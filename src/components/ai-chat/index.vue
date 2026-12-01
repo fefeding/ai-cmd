@@ -8,7 +8,7 @@
           <button class="ai-tab" :class="{ active: activeTab === 'chat' }" @click="activeTab = 'chat'">
             <i class="bi bi-robot"></i> {{ t('ai.chat') }}
           </button>
-          <button class="ai-tab" :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">
+          <button v-if="SHOW_AUDIT_TAB" class="ai-tab" :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">
             <i class="bi bi-shield-check"></i> {{ t('audit.title') }}
           </button>
           <button v-if="SHOW_MONITOR_TAB" class="ai-tab" :class="{ active: activeTab === 'monitor' }" @click="activeTab = 'monitor'">
@@ -196,8 +196,8 @@
       </div>
     </div>
 
-    <!-- 审计面板 (Audit 模式) -->
-    <div v-show="activeTab === 'audit'" class="ai-audit-wrapper">
+    <!-- 审计面板 (Audit 模式) —— 暂不开放，保留代码便于日后恢复 -->
+    <div v-if="SHOW_AUDIT_TAB" v-show="activeTab === 'audit'" class="ai-audit-wrapper">
       <AuditPanel ref="auditPanelRef" />
     </div>
 
@@ -336,7 +336,8 @@ interface ChatMessage {
   isError?: boolean;
 }
 
-/** 内置对话的「监控」tab 暂不开放；改回 true 即可恢复入口与面板（相关逻辑均保留）。 */
+/** 内置对话的「审计」「监控」tab 暂不开放；改回 true 即可恢复入口与面板（相关逻辑均保留）。 */
+const SHOW_AUDIT_TAB = false;
 const SHOW_MONITOR_TAB = false;
 const activeTab = ref<'chat' | 'audit' | 'monitor'>('chat');
 const messagesContainer = ref<HTMLElement>();
