@@ -157,14 +157,23 @@ pnpm electron:build:linux  # Linux (AppImage)
 
 ### macOS 打开提示
 
-CI 自动构建的 macOS 客户端**未使用 Apple Developer ID 签名公证**（无证书），下载后首次打开会提示“已损坏，无法打开”。这是 Gatekeeper 的 quarantine 拦截，并非文件损坏。解除拦截：
+CI 自动构建的 macOS 客户端**未使用 Apple Developer ID 签名公证**（无证书），下载后首次打开会被 Gatekeeper 拦截，并非文件损坏。不同 macOS 版本提示不同：
+
+- 较新版本：`Apple 无法验证“AICmd”是否包含可能危害 Mac 安全或泄漏隐私的恶意软件`，弹窗只有“完成”和“移到废纸篓”，没有“仍要打开”。
+- 较旧版本：`“AICmd”已损坏，无法打开。你应该移到废纸篓。`
+
+任选一种方式解除拦截：
 
 ```bash
-# 下载后执行，移除 quarantine 属性即可正常打开
+# 方式 1：下载/安装后移除 quarantine 属性，再重新打开
 xattr -cr /Applications/AICmd.app
+open /Applications/AICmd.app
 ```
 
-如果你自己有 Developer ID 证书，可在本地直接 `pnpm electron:build:mac` 出已签名的版本（脚本会自动从 keychain 取证书）。
+- 方式 2：打开「系统设置 → 隐私与安全性」，在底部找到被拦截的提示，点「仍要打开」。
+- 方式 3：在 Finder 中右键 `AICmd.app` → 「打开」→ 再次点「打开」。
+
+CI 的 ad-hoc 签名（`codesign --sign -`）不能消除该提示，只有 Developer ID 签名 + 公证（notarization）才可以。如果你自己有 Developer ID 证书，可在本地直接 `pnpm electron:build:mac` 出已签名的版本（脚本会自动从 keychain 取证书）。
 
 ### Automated Builds (CI/CD)
 
