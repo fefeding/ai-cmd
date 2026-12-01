@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.6
 
+- 修复 macOS 本地网络隐私权限（LNP）拦截 Node 进程访问局域网导致 RDP 连不上：隧道直连失败后识别 `EHOSTUNREACH` 形态并给出明确授权指引；自动启用 Python 本地 TCP 中转后备通道（探测宿主可用解释器、支持 `AICMD_LNP_RELAY_PYTHON` / `AICMD_LNP_RELAY=0` 配置）；VSCode 插件在检测到拦截时用宿主 Electron 运行时重启后端；Electron 打包声明 `NSLocalNetworkUsageDescription`。
 - RDP AI 桌面操作能力统一：内置 AI 对话与编辑器 MCP 对话共用 `server/rdp-tools.ts` 中的同一份工具定义与摘要逻辑。`rdp_screenshot` 支持裁剪与质量参数；新增 `rdp_open_url`、`rdp_paste`、`rdp_batch`、`rdp_wait_for` 组合工具；截图以 MCP image content / 下一轮图片附件交给模型，多图（batch）不再互相覆盖。
 - 修复外部 MCP 桥接未剥离 `rdp_` 前缀导致所有 RDP 工具调用失败的问题；改为工具名与方法名双向归一化 + allowlist，未知工具给出支持列表。
 - `rdp_batch` 失败时保留已执行步骤与 `failedIndex`；超时改为整批总预算，取消可在步骤间生效；`rdp_wait_for` 单帧独立超时，持续动画时返回 `stable=false` 与原因而不是无限等待。
