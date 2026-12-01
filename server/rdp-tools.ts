@@ -18,7 +18,9 @@ export type RdpMethod =
   | 'open_url'
   | 'paste'
   | 'batch'
-  | 'wait_for';
+  | 'wait_for'
+  | 'find_text'
+  | 'click_text';
 
 export interface RdpToolDefinition {
   /** 暴露给 AI 的工具名，带 rdp_ 前缀 */
@@ -68,7 +70,11 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
   {
     name: 'rdp_click',
     method: 'click',
-    description: 'Click on the attached remote desktop at desktop pixel coordinates from rdp_screenshot.',
+    description:
+      'Click on the attached remote desktop at desktop pixel coordinates from rdp_screenshot. ' +
+      'Set screenshot=true to capture the screen immediately after the click and include the image in the result — ' +
+      'this fuses "click + observe" into one call and saves a model round-trip. ' +
+      'Use screenshotRegion / screenshotQuality to zoom into a small area of the result.',
     parameters: {
       type: 'object',
       properties: {
@@ -76,6 +82,20 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
         y: { type: 'integer' },
         button: { type: 'string', enum: ['left', 'right', 'middle'] },
         doubleClick: { type: 'boolean' },
+        screenshot: { type: 'boolean', description: 'Capture a screenshot right after the click and include it in the result.' },
+        screenshotQuality: { type: 'number', minimum: 0.1, maximum: 1, description: 'JPEG quality for the follow-up screenshot.' },
+        screenshotRegion: {
+          type: 'object',
+          description: 'Crop the follow-up screenshot; coordinates are in desktop pixels.',
+          properties: {
+            x: { type: 'integer', minimum: 0 },
+            y: { type: 'integer', minimum: 0 },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
       },
       required: ['x', 'y'],
       additionalProperties: false,
@@ -223,6 +243,72 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
     timeoutMs: 60000,
   },
   {
+    name: 'rdp_find_text',
+    method: 'find_text',
+    description:
+      'Locate a piece of text on the remote desktop by OCR/vision and return its center coordinates and bounding box. ' +
+      'Use this when you know WHAT to click but not where — e.g. a button label, menu item or tab name. ' +
+      'Coordinates are in desktop pixels (absolute), so they can be passed straight to rdp_click. ' +
+      'If region is given, the search is limited to that desktop-pixel rectangle and returned coordinates are still absolute.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'The text to find (exact or approximate; Chinese and English both supported).' },
+        index: { type: 'integer', minimum: 0, description: 'Which match to return when several exist. Default 0.' },
+        region: {
+          type: 'object',
+          description: 'Optional search area in desktop pixels.',
+          properties: {
+            x: { type: 'integer', minimum: 0 },
+            y: { type: 'integer', minimum: 0 },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: readonly,
+    timeoutMs: 30000,
+  },
+  {
+    name: 'rdp_click_text',
+    method: 'click_text',
+    description:
+      'Find text on screen with OCR/vision and click its center in one call — fuses "locate + click + observe" into a single tool call. ' +
+      'Prefer this over manually reading coordinates from a screenshot when the target has a visible label. ' +
+      'Set screenshot=true to include a follow-up screenshot in the result.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'The text label to click.' },
+        index: { type: 'integer', minimum: 0, description: 'Which match to click when several exist. Default 0.' },
+        region: {
+          type: 'object',
+          description: 'Optional search area in desktop pixels.',
+          properties: {
+            x: { type: 'integer', minimum: 0 },
+            y: { type: 'integer', minimum: 0 },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button. Default left.' },
+        doubleClick: { type: 'boolean' },
+        screenshot: { type: 'boolean', description: 'Capture a screenshot right after clicking and include it in the result.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+    timeoutMs: 35000,
+  },
+  {
     name: 'rdp_wait_for',
     method: 'wait_for',
     description:
@@ -324,6 +410,23 @@ export function summarizeRdpResult(method: RdpMethod, result: any, imageNote?: s
       ? ` region=${JSON.stringify((result as any).region)}; coordinates in this image are relative to the region origin`
       : '';
     return `Screenshot captured: ${size}${flag}${region}.${note}`;
+  }
+  if (method === 'find_text') {
+    const matches: any[] = Array.isArray(result?.matches) ? result.matches : [];
+    if (!result?.ok || !matches.length) {
+      return `find_text: ${result?.error || `no match for "${result?.text || ''}"`}.`;
+    }
+    const lines = matches.map((m, i) =>
+      `  [${i}] "${m.text}" center=(${m.x},${m.y}) bbox=(${m.bbox?.x},${m.bbox?.y},${m.bbox?.width},${m.bbox?.height})${m.confidence != null ? ` conf=${m.confidence}` : ''}`
+    );
+    return `find_text found ${matches.length} match(es) for "${result.text}" (coordinates are absolute desktop pixels):\n${lines.join('\n')}${note ? `\n${note}` : ''}`;
+  }
+  if (method === 'click_text') {
+    const located = result?.located || {};
+    const tail = result?.ok === false
+      ? ` FAILED: ${result?.error || 'text not found'}`
+      : ` clicked center=(${located.x},${located.y}) from ${located.count} match(es)`;
+    return `click_text "${located.text || result?.text || ''}"${tail}.${note ? `\n${note}` : ''}`;
   }
   if (method === 'batch') {
     const steps: any[] = Array.isArray(result?.results) ? result.results : [];

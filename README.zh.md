@@ -376,12 +376,15 @@ AI Agent 自动检测目标操作系统并选择合适的命令。
 |---|---|
 | `rdp_screenshot` | 截取桌面；支持 `quality` 与 `region` 裁剪。裁剪图的坐标以裁剪区域左上角为原点。 |
 | `rdp_wait_for` | 轮询截图直到画面稳定，返回最后一帧及 `stable`、`frames`、`elapsedMs`；画面持续动画时附 `reason`，应视为“已加载但动画中”，不要反复重试。优先用它替代固定 `rdp_wait` + 截图。 |
-| `rdp_click`、`rdp_type`、`rdp_key`、`rdp_scroll` | 鼠标与键盘输入；坐标来自整屏截图的桌面像素。`rdp_type` 仅适合短文本。 |
+| `rdp_click`、`rdp_type`、`rdp_key`、`rdp_scroll` | 鼠标与键盘输入；坐标来自整屏截图的桌面像素。`rdp_type` 仅适合短文本。`rdp_click` 传 `screenshot:true` 可在点击后直接附带截图（配合 `screenshotRegion` 放大局部），把“点击 + 观察”合成一次调用。 |
+| `rdp_find_text`、`rdp_click_text` | 按可见文字定位控件：`find_text` 返回绝对桌面坐标与 bbox，`click_text` 一步完成“定位 + 点击 + 可选截图”。复用已配置的多模态模型做视觉定位，无需额外 OCR 依赖；未配置 API Key 时给出明确提示。 |
 | `rdp_clipboard`、`rdp_paste` | 写入远程剪贴板；`rdp_paste` 一步完成剪贴板 + `Ctrl+V`。 |
 | `rdp_open_url` | 一步在远程浏览器打开 `http(s)` 网址（剪贴板 + `Ctrl+L` + 粘贴 + 回车）。网址是在**远程机器上**打开的，可访问本机无法访问的内网地址。 |
 | `rdp_upload` | 通过 RDP 文件通道上传 base64 编码的文件。 |
 | `rdp_batch` | 一次调用顺序执行最多 20 个动作，超时是整批总预算。失败时返回 `ok:false`、`failedIndex` 及已执行步骤的结果——这些动作已经真实发生在远程桌面上。 |
 | `rdp_wait` | 简单场景下的固定时长等待。 |
+
+**Agent 执行预算**：内置对话的单轮预算为 60 次迭代（消息窗口 200 条）。接近上限时会通过 `steer` 注入效率提示（优先 `rdp_batch` / `click_text`、用顶部搜索框而非层层菜单、不要重复截图）；若仍触顶且任务未完成，会自动清理强制总结并续跑最多 2 次，仍无法完成时才停止并说明原因。用户随时可点「停止」中断。
 
 `rdp_*` 工具名会在内部归一化为不带前缀的 method，因此本地桥接下 `rdp_screenshot` 与 `screenshot` 都能识别。截图保存在系统临时目录下权限为 0700 的私有目录中，文件权限 0600，30 分钟后自动清理。解除绑定后桥接立即失效。
 

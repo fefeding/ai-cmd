@@ -17,6 +17,7 @@ import { extractTextFromContent } from '@cicctencent/agent-core';
 import { RDP_TOOLS, rdpTimeoutMs, collectRdpImages, summarizeRdpResult, normalizeRdpMethod } from '../rdp-tools';
 import type { RdpMethod } from '../rdp-tools';
 import { BatchFailure } from './rdp-control.service';
+import type { RdpVisionLocator, RdpVisionMatch } from './rdp-control.service';
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
@@ -46,6 +47,8 @@ export interface AgentEvent {
   auditEntry?: any;
   /** LLM token 消耗统计（done 事件携带） */
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+  /** done 事件的迭代轮数；等于 maxIterations 时说明任务因预算耗尽被强制总结 */
+  iterations?: number;
 }
 
 export type AgentEventCallback = (event: AgentEvent) => void;
@@ -104,6 +107,7 @@ interface IRdpControl {
   isAlive(sessionId: string): boolean;
   cancel(sessionId: string): void;
   getClient?(sessionId: string): { host?: string; username?: string; name?: string } | undefined;
+  setVisionLocator?(locator: RdpVisionLocator): void;
 }
 
 // ========== Agent System Prompt ==========
@@ -185,13 +189,16 @@ const RDP_AGENT_PROMPT = `You are also connected to a live Windows remote deskto
 Desktop working rules:
 1. Always call rdp_screenshot first to understand the current screen before acting.
 2. Coordinates are pixels in the desktop coordinate system reported by rdp_screenshot. Click only on elements you can identify in the screenshot. If you used the region parameter, coordinates are relative to that crop.
-3. After each action, call rdp_wait_for (screen-stability wait that returns the screenshot) instead of a fixed rdp_wait + rdp_screenshot. If it returns stable=false, the screen is loaded but animating — do not keep retrying.
-4. To open a web page use rdp_open_url (one call: clipboard + Ctrl+L + paste + Enter). Never type URLs character by character.
-5. For long text, scripts or non-ASCII input use rdp_paste (clipboard + Ctrl+V). Use rdp_type only for short ASCII text and rdp_key for Enter / Escape / Tab / shortcuts.
-6. For multi-step GUI flows (click, type, press Enter, wait) use rdp_batch so the steps run without a model round-trip each. If it returns ok=false, read failedIndex and results: steps before failedIndex already happened on the remote desktop — do not blindly rerun the whole batch.
-7. Use rdp_screenshot's region parameter to zoom into small text (e.g. tickers, table cells) instead of reading a full-screen image.
-8. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
-9. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.`;
+3. To click a labeled control, prefer rdp_click_text("visible label") — it locates the text by vision and clicks in one call. Use rdp_find_text first if you need the coordinates without clicking. Fall back to rdp_click(x,y) only for unlabeled icons/regions.
+4. After each action, use rdp_click with screenshot=true (click + observe in one call) or rdp_wait_for (screen-stability wait returning the screenshot). NEVER do a fixed rdp_wait followed by a separate rdp_screenshot — that wastes a round-trip. If wait_for returns stable=false, the screen is loaded but animating — do not keep retrying.
+5. To open a web page use rdp_open_url (one call: clipboard + Ctrl+L + paste + Enter). Never type URLs character by character.
+6. For long text, scripts or non-ASCII input use rdp_paste (clipboard + Ctrl+V). Use rdp_type only for short ASCII text and rdp_key for Enter / Escape / Tab / shortcuts.
+7. MANDATORY: for any multi-step GUI flow (click → wait → click → type → Enter), use a single rdp_batch call with all steps; do NOT issue one tool call per step. If it returns ok=false, read failedIndex and results: steps before failedIndex already happened on the remote desktop — do not blindly rerun the whole batch.
+8. Use rdp_screenshot's region parameter to zoom into small text (e.g. tickers, table cells) instead of reading a full-screen image.
+9. Desktop navigation strategy (generic, applies to any app): desktop applications usually expose a global search box in the top bar — prefer typing what you need there over drilling through menus. Do NOT assume mobile-app navigation paths ("Me → Services → …") exist on the desktop version. If one entrance fails, try the search box before clicking through more menus. Never repeat an identical screenshot/wait more than twice — change approach or report what you found.
+10. Persistence: keep working until the user's goal is achieved or you hit a genuine blocker (login requiring the user's phone, missing credentials). Do not stop just because one path failed. If you do hit a blocker, state exactly what is needed from the user.
+11. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
+12. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.`;
 
 
 // ============================================================
@@ -226,8 +233,10 @@ export class AIService {
   private pendingRdpImages = new Map<string, string[]>();
   /** 单轮最多附加的截图数，避免 rdp_batch 把上下文撑爆 */
   private readonly MAX_PENDING_RDP_IMAGES = 4;
-  private readonly MAX_MESSAGES = 50;
-  private readonly MAX_AGENT_ITERATIONS = 15;
+  private readonly MAX_MESSAGES = 200;
+  private readonly MAX_AGENT_ITERATIONS = 60;
+  /** 触顶后自动续跑次数上限，防止任务在无法完成时无限循环 */
+  private readonly MAX_AUTO_CONTINUES = 2;
 
   constructor(sshService?: ISSHService, skillService?: ISkillService, auditService?: AuditService, rdpControl?: IRdpControl) {
     this.configDir = getDataDir();
@@ -239,6 +248,9 @@ export class AIService {
     this.skillService = skillService;
     this.auditService = auditService;
     this.rdpControl = rdpControl;
+    // 注入 LLM 视觉定位器：find_text / click_text 复用用户已配置的多模态模型，
+    // 不引入额外 OCR 依赖。provider 在调用时惰性创建，支持运行中改配置。
+    rdpControl?.setVisionLocator?.((image, text, index, signal) => this.visionLocate(image, text, index, signal));
 
     // 初始化 agent-core 组件
     this.toolRegistry = new ToolRegistry();
@@ -350,6 +362,22 @@ export class AIService {
             content: [{ type: 'text', text: '[RDP screenshot] Current remote desktop:' }, ...imageParts],
           });
         }
+      },
+    });
+
+    // RDP GUI 任务接近预算上限时，通过 steer 注入效率提示，避免把轮次浪费在
+    // 重复截图 / 逐个菜单试探上。不绑定具体应用或坐标，属于通用导航策略。
+    hooks.push({
+      name: 'rdp-iteration-efficiency-nudge',
+      event: 'on_iteration_start',
+      handler: async (ctx) => {
+        if (!this.rdpControl?.isAlive(ctx.sessionId)) return;
+        const nudges: Record<number, string> = {
+          20: '[System: efficiency] You are spending many rounds on GUI steps. Combine click/type/wait into rdp_batch calls, use rdp_wait_for instead of rdp_wait + rdp_screenshot, and prefer the app\'s top search box over digging through menus. Stay focused on the user\'s goal.',
+          45: '[System: urgency] Finish the user\'s task in the fewest remaining steps. Use rdp_batch for any remaining multi-step flow. If you already have the answer, report it now instead of exploring further.',
+        };
+        const message = nudges[ctx.iteration];
+        if (message) this.engine?.steer(ctx.sessionId, message);
       },
     });
 
@@ -614,6 +642,78 @@ export class AIService {
     }
   }
 
+  /**
+   * 用已配置的多模态 LLM 从截图中定位文字，返回截图坐标系内的匹配列表。
+   * 这是 rdp_find_text / rdp_click_text 的视觉内核，也供 MCP 工具调用链复用。
+   */
+  private async visionLocate(
+    image: string,
+    text: string,
+    index: number,
+    signal?: AbortSignal,
+  ): Promise<RdpVisionMatch[]> {
+    const provider = this.ensureLLMProvider();
+    if (!provider) throw new Error('rdp_find_text requires a configured LLM (API key)');
+    const mimeType = image.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png';
+    const prompt =
+      `Find the text "${text}" in this screenshot. Return ONLY a JSON object (no markdown) with this shape:\n` +
+      `{"matches":[{"text":"<exact visible text>","x":<center x in pixels>,"y":<center y in pixels>,` +
+      `"bbox":{"x":<left>,"y":<top>,"width":<w>,"height":<h>},"confidence":<0-1>}]}\n` +
+      `Coordinates must be in the exact pixel coordinate system of the provided image, ` +
+      `with (0,0) at the top-left. Include every distinct match you can see, ordered left-to-right then top-to-bottom. ` +
+      `If nothing matches, return {"matches":[]}. Do not guess: a partial or semantically similar label is acceptable, ` +
+      `but an unrelated element is not.`;
+    const response = await provider.chat({
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image', source: image, mimeType },
+        ],
+      }],
+      temperature: 0,
+      maxTokens: 1200,
+      responseFormat: { type: 'json_object' },
+      abortSignal: signal,
+    });
+    const raw = extractTextFromContent(response.choices?.[0]?.message?.content);
+    const parsed = this.parseVisionMatches(raw, text);
+    if (!parsed.length) return [];
+    return index > 0 ? parsed.slice(index) : parsed;
+  }
+
+  private parseVisionMatches(raw: string, fallbackText: string): RdpVisionMatch[] {
+    let data: any;
+    try {
+      const start = raw.indexOf('{');
+      const end = raw.lastIndexOf('}');
+      data = JSON.parse(start >= 0 && end > start ? raw.slice(start, end + 1) : raw);
+    } catch { return []; }
+    const items = Array.isArray(data?.matches)
+      ? data.matches
+      : Array.isArray(data?.results)
+        ? data.results
+        : Array.isArray(data)
+          ? data
+          : [];
+    return items.map((m: any): RdpVisionMatch | null => {
+      const bbox = m?.bbox || m?.box || {};
+      const x = Number(m?.x ?? (Number(bbox.x) + Number(bbox.width) / 2));
+      const y = Number(m?.y ?? (Number(bbox.y) + Number(bbox.height) / 2));
+      const bx = Number(bbox.x ?? x);
+      const by = Number(bbox.y ?? y);
+      const bw = Number(bbox.width ?? 10);
+      const bh = Number(bbox.height ?? 10);
+      if (![x, y, bx, by, bw, bh].every(Number.isFinite)) return null;
+      return {
+        text: String(m?.text || fallbackText),
+        x, y,
+        bbox: { x: bx, y: by, width: Math.max(1, bw), height: Math.max(1, bh) },
+        confidence: m?.confidence != null ? Number(m.confidence) : undefined,
+      };
+    }).filter((m: RdpVisionMatch | null): m is RdpVisionMatch => !!m);
+  }
+
   // ========== 命令安全检查 ==========
 
   private async isWindowsSession(sessionId: string): Promise<boolean> {
@@ -787,7 +887,7 @@ export class AIService {
       case 'tool_call':   return { type: 'tool_call', tool: event.tool, args: event.args };
       case 'tool_result': return { type: 'tool_result', tool: event.tool, result: event.result };
       case 'message':     return { type: 'message', content: event.content };
-      case 'done':        return { type: 'done', content: event.content, usage: event.usage };
+      case 'done':        return { type: 'done', content: event.content, usage: event.usage, iterations: (event as any).iterations };
       case 'error':       return { type: 'error', error: event.error };
       default:            return null;
     }
@@ -869,20 +969,62 @@ export class AIService {
             })),
           ]
         : userMessage;
-      const eventStream = engine.run({
-        sessionId,
-        message: messageContent,
-        context: context
-          ? { sessionId, terminalOutput: context, custom: { shell: shellExecutor } }
-          : { sessionId, custom: { shell: shellExecutor } },
-        abortSignal: ctrl.signal,
-        systemPromptOverride: systemPromptOverride || undefined,
-        skillId,
-      });
+      // 迭代预算触顶后自动续跑：agent-core 触顶时会强制做一次"任务结束"总结，
+      // 这里不把它当最终结果，而是清理注入消息后继续跑，直到真正完成或用完续跑次数。
+      let autoContinues = 0;
+      let lastDoneContent = '';
+      while (!ctrl.signal.aborted) {
+        const continuing = autoContinues > 0;
+        let runMessage: string | ContentPart[] = messageContent;
+        if (continuing) {
+          try {
+            const cleaned = engine.getHistorySnapshot(sessionId).filter((m) => {
+              const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+              return !text.includes('MAX ITERATIONS REACHED');
+            });
+            while (cleaned.length && cleaned[cleaned.length - 1].role === 'assistant') cleaned.pop();
+            engine.setHistory(sessionId, cleaned);
+          } catch { /* 清理失败不影响续跑 */ }
+          runMessage =
+            `[SYSTEM: AUTO-CONTINUE ${autoContinues}/${this.MAX_AUTO_CONTINUES}] ` +
+            `The previous run reached the iteration limit before finishing the user's task. ` +
+            `Continue from where you stopped — do NOT redo steps already completed. ` +
+            `Use rdp_batch for remaining multi-step GUI flows and report the concrete result only when the task is actually done.\n\n` +
+            `Original user request: ${userMessage}`;
+        }
 
-      for await (const coreEvent of eventStream) {
-        const mapped = this.mapCoreEvent(coreEvent);
-        if (mapped) eventCallback(mapped);
+        const eventStream = engine.run({
+          sessionId,
+          message: runMessage,
+          context: context
+            ? { sessionId, terminalOutput: context, custom: { shell: shellExecutor } }
+            : { sessionId, custom: { shell: shellExecutor } },
+          abortSignal: ctrl.signal,
+          systemPromptOverride: systemPromptOverride || undefined,
+          skillId,
+        });
+
+        let hitLimit = false;
+        for await (const coreEvent of eventStream) {
+          if (coreEvent.type === 'done') {
+            lastDoneContent = coreEvent.content || lastDoneContent;
+            if (((coreEvent as any).iterations || 0) >= this.MAX_AGENT_ITERATIONS) {
+              hitLimit = true;
+              continue; // 触顶的强制总结不是任务完成，不发给 UI
+            }
+          }
+          const mapped = this.mapCoreEvent(coreEvent);
+          if (mapped) eventCallback(mapped);
+        }
+
+        if (!hitLimit) break;
+        if (autoContinues >= this.MAX_AUTO_CONTINUES) {
+          eventCallback({ type: 'system_info', content: `已连续 ${autoContinues} 次用满执行预算，停止自动续跑以避免无限循环。` });
+          eventCallback({ type: 'done', content: lastDoneContent || '任务已达到最大执行轮次，未能完成。请尝试拆分为更小的任务。' });
+          break;
+        }
+        autoContinues++;
+        eventCallback({ type: 'system_info', content: `执行已用满 ${this.MAX_AGENT_ITERATIONS} 轮，自动续跑 ${autoContinues}/${this.MAX_AUTO_CONTINUES}…` });
       }
     } catch (error: any) {
       eventCallback({ type: 'error', error: error.message || 'Agent runtime error' });

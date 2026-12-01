@@ -73,6 +73,25 @@ export interface RdpControlClient {
   registeredAt: number;
 }
 
+/**
+ * 由 AIService 注入的视觉定位函数：给定截图 data URI 与目标文字，
+ * 返回截图坐标系里的中心点与 bbox。RdpControlService 只负责坐标换算与点击，
+ * 不耦合任何 LLM provider，MCP 与内置 Agent 两条路径都能复用。
+ */
+export interface RdpVisionMatch {
+  text: string;
+  x: number;
+  y: number;
+  bbox: { x: number; y: number; width: number; height: number };
+  confidence?: number;
+}
+export type RdpVisionLocator = (
+  image: string,
+  text: string,
+  index: number,
+  signal?: AbortSignal,
+) => Promise<RdpVisionMatch[]>;
+
 interface PendingCall {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
@@ -94,6 +113,13 @@ export class RdpControlService {
   private seq = 0;
   /** 被取消的会话：组合方法在下一步前检查，call() 入口重置 */
   private cancelled = new Set<string>();
+  /** LLM 视觉定位器，由 AIService 注入；未注入时 find_text/click_text 返回明确错误 */
+  private visionLocator?: RdpVisionLocator;
+  private visionAbort = new Map<string, AbortController>();
+
+  setVisionLocator(locator?: RdpVisionLocator): void {
+    this.visionLocator = locator;
+  }
 
   /** 注册一个浏览器端 RDP 控制连接；同一 sessionId 重连时覆盖旧连接。 */
   register(ws: any, info: Record<string, any>): RdpControlClient {
@@ -176,6 +202,12 @@ export class RdpControlService {
         return this.openUrl(sessionId, params, budget) as Promise<T>;
       case 'paste':
         return this.paste(sessionId, params, budget) as Promise<T>;
+      case 'click':
+        return this.clickWithScreenshot(sessionId, params, budget) as Promise<T>;
+      case 'find_text':
+        return this.findText(sessionId, params, budget) as Promise<T>;
+      case 'click_text':
+        return this.clickText(sessionId, params, budget) as Promise<T>;
       case 'batch':
         return this.batch(sessionId, params, budget) as Promise<T>;
       case 'wait_for':
@@ -248,6 +280,83 @@ export class RdpControlService {
     await this.pause(sessionId, budget, 80);
     await this.callPrimitive(sessionId, 'key', { key: 'v', modifiers: ['ctrl'] }, budget);
     return { pasted: true, length: text.length };
+  }
+
+  /**
+   * 点击后可选追加一次截图，把「点击 + 观察」合成一次调用，省掉模型来回一轮。
+   * screenshotParams 只透传截图相关字段，不污染 click 原子调用的参数。
+   */
+  private async clickWithScreenshot(sessionId: string, params: Record<string, any>, budget: Budget): Promise<any> {
+    const { screenshot, screenshotQuality, screenshotRegion, ...clickParams } = params || {};
+    const clicked = await this.callPrimitive(sessionId, 'click', clickParams, budget);
+    if (!screenshot) return clicked;
+    await this.pause(sessionId, budget, 120);
+    const screenshotParams: Record<string, any> = {};
+    if (screenshotQuality != null) screenshotParams.quality = screenshotQuality;
+    if (screenshotRegion != null) screenshotParams.region = screenshotRegion;
+    const shot = await this.callPrimitive(sessionId, 'screenshot', screenshotParams, budget);
+    return { ...clicked, image: shot?.image, width: shot?.width, height: shot?.height, region: shot?.region };
+  }
+
+  /** 截图 + LLM 视觉定位，返回绝对桌面坐标；region 限定时把截图内坐标平移回桌面坐标。 */
+  private async findText(sessionId: string, params: Record<string, any>, budget: Budget): Promise<any> {
+    if (!this.visionLocator) throw new Error('rdp_find_text requires a vision-capable LLM; none is configured');
+    const text = String(params?.text || '').trim();
+    if (!text) throw new Error('rdp_find_text requires a non-empty text');
+    const index = clampInt(params?.index, 0, 50, 0);
+    const region = params?.region;
+    const screenshotParams: Record<string, any> = { quality: 0.9 };
+    if (region) screenshotParams.region = region;
+    const shot = await this.callPrimitive(sessionId, 'screenshot', screenshotParams, budget);
+    if (typeof shot?.image !== 'string') throw new Error('rdp_find_text could not capture the screen');
+
+    const controller = new AbortController();
+    this.visionAbort.set(sessionId, controller);
+    const timer = setTimeout(() => controller.abort(), Math.max(1000, budget.remaining() - 500));
+    try {
+      const matches = await this.visionLocator(shot.image, text, index, controller.signal);
+      const offsetX = region ? clampInt(region.x, 0, 100000, 0) : 0;
+      const offsetY = region ? clampInt(region.y, 0, 100000, 0) : 0;
+      const absolute = (matches || []).map((m) => ({
+        text: m.text || text,
+        x: Math.round(m.x + offsetX),
+        y: Math.round(m.y + offsetY),
+        bbox: {
+          x: Math.round(m.bbox.x + offsetX),
+          y: Math.round(m.bbox.y + offsetY),
+          width: Math.round(m.bbox.width),
+          height: Math.round(m.bbox.height),
+        },
+        confidence: m.confidence,
+      }));
+      return {
+        ok: absolute.length > 0,
+        text,
+        index,
+        count: absolute.length,
+        matches: absolute,
+        screen: { width: shot?.width, height: shot?.height },
+        ...(absolute.length ? {} : { error: `Text "${text}" not found on screen` }),
+      };
+    } finally {
+      clearTimeout(timer);
+      this.visionAbort.delete(sessionId);
+    }
+  }
+
+  /** 定位文字后直接点击其中心，一次调用完成「找到 + 点击 + 可选观察」。 */
+  private async clickText(sessionId: string, params: Record<string, any>, budget: Budget): Promise<any> {
+    const located = await this.findText(sessionId, params, budget);
+    if (!located.ok) return located;
+    const match = located.matches[clampInt(params?.index, 0, located.matches.length - 1, 0)] || located.matches[0];
+    const clicked = await this.clickWithScreenshot(sessionId, {
+      x: match.x,
+      y: match.y,
+      button: params?.button,
+      doubleClick: params?.doubleClick,
+      screenshot: params?.screenshot,
+    }, budget);
+    return { ...clicked, located: { text: located.text, x: match.x, y: match.y, bbox: match.bbox, count: located.count } };
   }
 
   /**
@@ -330,6 +439,7 @@ export class RdpControlService {
   /** 通知前端取消当前正在执行的动作（配合 ai-agent-stop 使用）。 */
   cancel(sessionId: string): void {
     this.cancelled.add(sessionId);
+    this.visionAbort.get(sessionId)?.abort();
     const client = this.clients.get(sessionId);
     if (!client || !this.isAlive(sessionId)) return;
     try { client.ws.send(JSON.stringify({ type: 'rdp-control-cancel' })); } catch { /* ignore */ }

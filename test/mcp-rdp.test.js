@@ -496,3 +496,71 @@ test('内置 Agent 的 rdp_* 工具：摘要文本与 MCP 一致，多图入队�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('rdp_click screenshot=true：点击后追加截图，image 合并进结果且参数不污染 click', async () => {
+  const service = new RdpControlService();
+  const { sent } = fakePeer(service, 'shot', (method) => {
+    if (method === 'click') return { result: { clicked: true, x: 5, y: 6 } };
+    if (method === 'screenshot') return { result: { image: 'data:image/jpeg;base64,AAA', width: 1280, height: 800 } };
+  });
+  const result = await service.call('shot', 'rdp_click', {
+    x: 5, y: 6, screenshot: true, screenshotQuality: 0.9,
+    screenshotRegion: { x: 1, y: 2, width: 3, height: 4 },
+  });
+  assert.deepEqual(sent.map((m) => m.method), ['click', 'screenshot']);
+  assert.deepEqual(sent[0].params, { x: 5, y: 6 }, 'screenshot 相关参数不应透传给 click');
+  assert.deepEqual(sent[1].params, { quality: 0.9, region: { x: 1, y: 2, width: 3, height: 4 } });
+  assert.equal(result.clicked, true);
+  assert.equal(result.image, 'data:image/jpeg;base64,AAA');
+
+  sent.length = 0;
+  await service.call('shot', 'rdp_click', { x: 1, y: 2 });
+  assert.deepEqual(sent.map((m) => m.method), ['click'], '未设置 screenshot 时不应多一次截图');
+});
+
+test('rdp_find_text / rdp_click_text：视觉定位 + 坐标平移 + 点击', async () => {
+  const service = new RdpControlService();
+  service.setVisionLocator(async (image, text) => {
+    assert.equal(image, 'data:image/jpeg;base64,AAA');
+    assert.equal(text, '我的');
+    return [{ text: '我的', x: 30, y: 40, bbox: { x: 10, y: 20, width: 40, height: 40 }, confidence: 0.95 }];
+  });
+  const { sent } = fakePeer(service, 'loc', (method) => {
+    if (method === 'screenshot') return { result: { image: 'data:image/jpeg;base64,AAA', width: 500, height: 400 } };
+    if (method === 'click') return { result: { clicked: true } };
+  });
+
+  const found = await service.call('loc', 'find_text', {
+    text: '我的', region: { x: 100, y: 200, width: 500, height: 400 },
+  });
+  assert.equal(found.ok, true);
+  assert.deepEqual(found.matches[0], {
+    text: '我的', x: 130, y: 240,
+    bbox: { x: 110, y: 220, width: 40, height: 40 }, confidence: 0.95,
+  });
+
+  sent.length = 0;
+  const clicked = await service.call('loc', 'rdp_click_text', { text: '我的', screenshot: false });
+  assert.deepEqual(sent.map((m) => m.method), ['screenshot', 'click']);
+  assert.equal(sent[1].params.x, 30, 'click_text 应点击视觉定位返回的绝对坐标');
+  assert.equal(clicked.located.text, '我的');
+
+  service.setVisionLocator(undefined);
+  const unavailable = await service.call('loc', 'find_text', { text: 'x' }).catch((e) => e);
+  assert.match(unavailable.message, /vision-capable LLM/);
+});
+
+test('摘要文本：find_text 列坐标，click_text 给出点击结果', () => {
+  const { summarizeRdpResult } = require('../dist/server/rdp-tools');
+  const found = summarizeRdpResult('find_text', {
+    ok: true, text: '我的', index: 0, count: 1,
+    matches: [{ text: '我的', x: 130, y: 240, bbox: { x: 110, y: 220, width: 40, height: 40 } }],
+  });
+  assert.match(found, /find_text found 1 match\(es\) for "我的"/);
+  assert.match(found, /center=\(130,240\) bbox=\(110,220,40,40\)/);
+  const clicked = summarizeRdpResult('click_text', {
+    ok: true, located: { text: '我的', x: 130, y: 240, count: 1 },
+  });
+  assert.match(clicked, /clicked center=\(130,240\) from 1 match\(es\)/);
+  assert.match(summarizeRdpResult('find_text', { ok: false, text: 'x', error: 'not found' }), /not found/);
+});

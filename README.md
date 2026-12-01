@@ -385,12 +385,15 @@ In addition to SSH terminals, this tool supports connecting to Windows via a **g
 |---|---|
 | `rdp_screenshot` | Capture the desktop; optional `quality` and `region` crop. Coordinates in a cropped image are relative to the crop origin. |
 | `rdp_wait_for` | Poll screenshots until the screen stabilizes; returns the final image with `stable`, `frames`, `elapsedMs` and a `reason` when it stays animated. Prefer it over a fixed `rdp_wait` + screenshot. |
-| `rdp_click`, `rdp_type`, `rdp_key`, `rdp_scroll` | Mouse and keyboard input; coordinates are desktop pixels from a full screenshot. Use `rdp_type` for short text only. |
+| `rdp_click`, `rdp_type`, `rdp_key`, `rdp_scroll` | Mouse and keyboard input; coordinates are desktop pixels from a full screenshot. Use `rdp_type` for short text only. `rdp_click` accepts `screenshot:true` (plus `screenshotRegion`) to return a screenshot right after the click, fusing "click + observe" into one call. |
+| `rdp_find_text`, `rdp_click_text` | Locate a control by its visible label: `find_text` returns absolute desktop coordinates and a bbox; `click_text` does locate + click (+ optional screenshot) in one call. Uses the configured multimodal LLM for vision — no extra OCR dependency; a clear error is returned when no API key is configured. |
 | `rdp_clipboard`, `rdp_paste` | Put text on the remote clipboard; `rdp_paste` also sends `Ctrl+V` in one step. |
 | `rdp_open_url` | Open an `http(s)` URL in the remote browser in one step (clipboard + `Ctrl+L` + paste + Enter). The URL is opened **on the remote machine**, which may reach hosts unreachable from your local computer. |
 | `rdp_upload` | Upload a base64-encoded file through the RDP file channel. |
 | `rdp_batch` | Run up to 20 actions in one call with a total time budget. On failure it returns `ok:false`, `failedIndex` and the results of steps that already ran — those actions already happened on the desktop. |
 | `rdp_wait` | Fixed-duration wait for simple cases. |
+
+**Agent execution budget**: the built-in chat allows 60 iterations per turn (200-message history window). Near the limit it injects efficiency nudges via `steer` (prefer `rdp_batch` / `click_text`, use the app's top search box instead of drilling through menus, avoid duplicate screenshots). If the iteration cap is still hit with the task unfinished, it clears the forced final summary and auto-continues up to 2 times before stopping with an explanation. Users can stop at any time.
 
 `rdp_*` tool names are normalized to unprefixed method names internally, so both `rdp_screenshot` and `screenshot` work over the local bridge. Screenshots are saved to a 0700 directory under the OS temp folder with 0600 file permissions and cleaned up after 30 minutes. Detaching the session invalidates the bridge immediately.
 
