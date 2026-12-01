@@ -33,7 +33,7 @@
     "identity": null,
     "entitlements": "build/entitlements.mac.plist",
     "entitlementsInherit": "build/entitlements.mac.plist",
-    "extendsInfo.plist": {
+    "extendInfo": {
       "NSLocalNetworkUsageDescription": "AICmd needs to reach computers on your local network to establish SSH and Remote Desktop (RDP) connections."
     }
   },

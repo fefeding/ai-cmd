@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.7
+
+- 修复 macOS 客户端打包配置：`electron-builder.json` 的 `NSLocalNetworkUsageDescription` 字段从非法的 `extendsInfo.plist` 改为 `extendInfo`，恢复 win/mac/linux 三平台客户端构建。
+
 ## 1.1.6
 
 - 修复 macOS 本地网络隐私权限（LNP）拦截 Node 进程访问局域网导致 RDP 连不上：隧道直连失败后识别 `EHOSTUNREACH` 形态并给出明确授权指引；自动启用 Python 本地 TCP 中转后备通道（探测宿主可用解释器、支持 `AICMD_LNP_RELAY_PYTHON` / `AICMD_LNP_RELAY=0` 配置）；VSCode 插件在检测到拦截时用宿主 Electron 运行时重启后端；Electron 打包声明 `NSLocalNetworkUsageDescription`。
