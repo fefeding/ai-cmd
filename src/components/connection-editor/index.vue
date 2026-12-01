@@ -80,6 +80,13 @@
           </div>
         </div>
 
+        <!-- 自动模式下的本机密钥口令（~/.ssh 中的加密私钥） -->
+        <div v-if="form.type === 'ssh' && form.authType === 'auto'" class="mb-3">
+          <label class="form-label">{{ t('connection.localKeyPassphrase') }}</label>
+          <input type="password" class="form-control" v-model="form.passphrase" :placeholder="t('connection.passphrasePlaceholder')">
+          <div class="form-text">{{ t('connection.localKeyPassphraseHint') }}</div>
+        </div>
+
       <!-- 整理与归类（可选，侧栏树使用） -->
       <div class="card mb-3">
         <div class="card-header" @click="showGroupTags = !showGroupTags" style="cursor: pointer;">

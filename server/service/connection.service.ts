@@ -2,10 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import { utils as ssh2Utils } from 'ssh2';
 import { ConnectionEntity } from '../model/connection.entity';
 import { getDataPath } from '../utils/data-dir';
 import { connectWithProxy } from '../utils/proxy';
-import { execSync } from 'child_process';
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 const SECRET_FIELDS: Array<keyof ConnectionEntity> = ['password', 'privateKey', 'passphrase'];
@@ -323,7 +323,7 @@ export class ConnectionService {
 
     if (connection.authType === 'privateKey' && connection.privateKey) {
       log(`使用私钥认证`);
-      config.privateKey = this.convertToPEM(connection.privateKey, undefined, onLog);
+      config.privateKey = this.normalizePrivateKey(connection.privateKey, connection.passphrase, onLog);
       if (connection.passphrase) {
         log(`使用密钥口令保护`);
         config.passphrase = connection.passphrase;
@@ -334,9 +334,14 @@ export class ConnectionService {
     } else {
       // 没有配置密码和证书，尝试使用本机 SSH 密钥
       log(`未配置密码或私钥，尝试使用本机 SSH 密钥`);
-      const localKeyResult = this.getLocalSSHKey(onLog);
+      const localKeyResult = this.getLocalSSHKey(onLog, connection.passphrase);
       if (localKeyResult) {
         config.privateKey = localKeyResult.key;
+        // 本机密钥若加密，用连接配置中的口令解锁（auto 模式下也可填写）
+        if (connection.passphrase) {
+          log(`使用本机密钥口令`);
+          config.passphrase = connection.passphrase;
+        }
       } else {
         log(`未找到可用的认证方式`);
       }
@@ -376,7 +381,10 @@ export class ConnectionService {
   /**
    * 获取本机 SSH 密钥（自动扫描 ~/.ssh 目录下的私钥文件）
    */
-  private getLocalSSHKey(onLog?: (msg: string) => void): { key: string; keyPath: string } | null {
+  private getLocalSSHKey(
+    onLog?: (msg: string) => void,
+    passphrase?: string
+  ): { key: string; keyPath: string } | null {
     const log = (msg: string) => { console.log(`[SSH] ${msg}`); onLog?.(msg); };
     const sshDir = path.join(os.homedir(), '.ssh');
     
@@ -415,8 +423,8 @@ export class ConnectionService {
           // 简单验证是否是有效的私钥文件（包含 BEGIN ... PRIVATE KEY）
           if (key.includes('BEGIN') && key.includes('PRIVATE KEY')) {
             log(`使用本机密钥: ${keyPath}`);
-            const convertedKey = this.convertToPEM(key, keyPath, onLog);
-            return { key: convertedKey, keyPath };
+            const normalizedKey = this.normalizePrivateKey(key, passphrase, onLog);
+            return { key: normalizedKey, keyPath };
           }
         } catch (e) {
           log(`读取密钥文件失败 ${keyPath}: ${(e as Error).message}`);
@@ -458,100 +466,60 @@ export class ConnectionService {
   }
 
   /**
-   * 处理私钥格式
-   * ssh2 库对 OpenSSH 格式支持不完善，需要转换为 PEM 格式
+   * 规范化私钥格式，返回 ssh2 可直接解析的私钥内容。
+   *
+   * ssh2 1.x 原生支持 OpenSSH（含加密）、PKCS#1（RSA/DSA/EC）、PPK v2，
+   * 这些格式一律原样返回 —— 尤其不做预解析，避免加密 OpenSSH 密钥被重复
+   * 执行 bcrypt KDF（每次约 180ms）。
+   *
+   * 唯一已知盲区是 PKCS#8：
+   *   BEGIN PRIVATE KEY / BEGIN ENCRYPTED PRIVATE KEY
+   * ssh2 无法解析，用 Node crypto 读入后按密钥类型导出为 ssh2 支持的格式：
+   *   RSA -> PKCS#1（BEGIN RSA PRIVATE KEY）
+   *   EC  -> SEC1（BEGIN EC PRIVATE KEY）
+   *   ed25519 -> Node 无可用导出格式，给出明确错误提示，不静默失败
+   *
+   * @param passphrase 加密私钥的口令，解析加密 PKCS#8 时必需
    */
-  private convertToPEM(privateKey: string, keyPath?: string, onLog?: (msg: string) => void): string {
+  private normalizePrivateKey(
+    privateKey: string,
+    passphrase?: string,
+    onLog?: (msg: string) => void
+  ): string {
     const log = (msg: string) => { console.log(`[SSH] ${msg}`); onLog?.(msg); };
-    // 如果已经是 PEM 格式（PKCS#1 或 PKCS#8），直接返回
-    if (privateKey.includes('BEGIN RSA PRIVATE KEY') || privateKey.includes('BEGIN PRIVATE KEY')) {
-      log(`私钥已是 PEM 格式，无需转换`);
-      return privateKey;
-    }
-    
-    // OpenSSH 格式：尝试多种方式转换
-    if (privateKey.includes('BEGIN OPENSSH PRIVATE KEY')) {
-      log(`检测到 OpenSSH 格式私钥，需要转换为 PEM 格式`);
-      // 方式1: 使用 ssh-keygen 转换（最可靠，不修改原文件）
-      if (keyPath) {
-        const converted = this.convertWithSSHKeygen(keyPath, onLog);
-        if (converted) return converted;
-      }
-      
-      // 方式2: 使用 Node.js crypto（部分版本支持）
-      try {
-        const keyObject = crypto.createPrivateKey(privateKey);
-        const result = keyObject.export({ type: 'pkcs1', format: 'pem' }).toString();
-        log(`使用 Node.js crypto 成功转换私钥格式为 PEM`);
-        return result;
-      } catch (e) {
-        log(`crypto.createPrivateKey 转换失败: ${(e as Error).message}`);
-      }
-      
-      // 方式3: 直接返回，让 ssh2 尝试解析
-      log(`无法转换 OpenSSH 格式私钥，尝试直接传递给 ssh2`);
-      return privateKey;
-    }
-    
-    // 其他未知格式：尝试用 Node.js crypto 解析并导出为 PEM
-    try {
-      const keyObject = crypto.createPrivateKey(privateKey);
-      const result = keyObject.export({ type: 'pkcs8', format: 'pem' }).toString();
-      log(`使用 Node.js crypto 成功转换未知格式私钥为 PEM`);
-      return result;
-    } catch (e) {
-      log(`转换私钥格式失败，使用原始私钥: ${(e as Error).message}`);
-      return privateKey;
-    }
-  }
 
-  /**
-   * 使用 ssh-keygen 将 OpenSSH 格式私钥转换为 PEM 格式
-   * 通过复制到临时文件来避免修改原始密钥
-   */
-  private convertWithSSHKeygen(keyPath: string, onLog?: (msg: string) => void): string | null {
-    const log = (msg: string) => { console.log(`[SSH] ${msg}`); onLog?.(msg); };
-    try {
-      log(`使用 ssh-keygen 转换私钥: ${keyPath}`);
-      const tmpDir = path.join(os.tmpdir(), 'aicmd-ssh-key-convert');
-      if (!fs.existsSync(tmpDir)) {
-        fs.mkdirSync(tmpDir, { recursive: true });
-      }
-      
-      const tmpKeyPath = path.join(tmpDir, 'temp_key');
-      fs.copyFileSync(keyPath, tmpKeyPath);
-      
-      // 设置文件权限为仅所有者可读写（Unix 系统需要）
-      if (process.platform !== 'win32') {
-        fs.chmodSync(tmpKeyPath, 0o600);
-      }
-      
-      // 使用 ssh-keygen 转换为 PEM 格式
-      execSync(`ssh-keygen -p -m PEM -f "${tmpKeyPath}" -N ""`, {
-        timeout: 5000,
-        stdio: 'pipe'
-      });
-      
-      const convertedKey = fs.readFileSync(tmpKeyPath, 'utf8');
-      
-      // 清理临时文件
-      try {
-        fs.unlinkSync(tmpKeyPath);
-      } catch (e) {
-        // 忽略清理失败
-      }
-      
-      if (convertedKey.includes('BEGIN RSA PRIVATE KEY') || convertedKey.includes('BEGIN PRIVATE KEY')) {
-        log(`使用 ssh-keygen 成功转换私钥格式为 PEM`);
-        return convertedKey;
-      }
-      
-      log(`ssh-keygen 转换后未得到 PEM 格式密钥`);
-      return null;
-    } catch (e) {
-      log(`ssh-keygen 转换失败: ${(e as Error).message}`);
-      return null;
+    const isPKCS8 = /-----BEGIN (ENCRYPTED )?PRIVATE KEY-----/.test(privateKey);
+    if (!isPKCS8) {
+      return privateKey;
     }
+
+    let keyObject: crypto.KeyObject;
+    try {
+      keyObject = crypto.createPrivateKey({ key: privateKey, passphrase });
+    } catch (e) {
+      const reason = (e as Error).message;
+      log(`PKCS#8 私钥解析失败（可能口令错误或密钥损坏）: ${reason}`);
+      throw new Error(`无法解析私钥: ${reason}`);
+    }
+
+    const candidates: Array<{ type: 'pkcs1' | 'sec1'; label: string }> = [
+      { type: 'pkcs1', label: 'PKCS#1' },
+      { type: 'sec1', label: 'SEC1' },
+    ];
+    for (const candidate of candidates) {
+      try {
+        const result = keyObject.export({ type: candidate.type, format: 'pem' }).toString();
+        if (ssh2Utils.parseKey(result) instanceof Error) continue;
+        log(`已将 PKCS#8 私钥转换为 ${candidate.label} 格式`);
+        return result;
+      } catch (_) {
+        // 当前密钥类型不支持该导出格式，尝试下一种
+      }
+    }
+
+    const detail = '无法将 PKCS#8 私钥转换为 ssh2 支持的格式（ed25519 密钥请使用 OpenSSH 格式，例如 ssh-keygen -t ed25519）';
+    log(detail);
+    throw new Error(detail);
   }
 
   /**

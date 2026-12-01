@@ -1,6 +1,6 @@
 {
   "name": "@fefeding/aicmd",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "packageManager": "pnpm@10.15.0",
   "private": false,
   "type": "commonjs",
@@ -30,6 +30,7 @@
     "preview": "vite preview",
     "build-only": "vite build && npm run build-server",
     "build-server": "tsc -p tsconfig.server.json",
+    "test": "npm run build-server && node --test test/*.test.js",
     "prepublishOnly": "npm run build",
     "type-check": "vue-tsc --noEmit --composite false",
     "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-path .gitignore",

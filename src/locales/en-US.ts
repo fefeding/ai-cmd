@@ -109,6 +109,8 @@ export default {
     privateKeyPlaceholder: 'Paste private key content or select a file...',
     passphrase: 'Key Passphrase (Optional)',
     passphrasePlaceholder: 'If the key is password-protected',
+    localKeyPassphrase: 'Local Key Passphrase (Optional)',
+    localKeyPassphraseHint: 'Only needed when using an encrypted key from ~/.ssh in auto mode',
     loadFromFile: 'Load from File',
     privateKeyLoaded: 'Private key loaded',
     privateKeyLoadFailed: 'Failed to read private key file',

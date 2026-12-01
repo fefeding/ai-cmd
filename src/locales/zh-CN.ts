@@ -109,6 +109,8 @@ export default {
     privateKeyPlaceholder: '粘贴私钥内容或选择文件...',
     passphrase: '私钥密码（可选）',
     passphrasePlaceholder: '如果私钥有密码保护',
+    localKeyPassphrase: '本机密钥密码（可选）',
+    localKeyPassphraseHint: '仅在自动模式使用本机加密私钥（~/.ssh）时需要填写',
     loadFromFile: '从文件加载',
     privateKeyLoaded: '私钥已加载',
     privateKeyLoadFailed: '读取私钥文件失败',
