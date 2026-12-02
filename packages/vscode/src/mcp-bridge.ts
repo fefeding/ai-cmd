@@ -545,8 +545,12 @@ export class ChatContextBridge implements vscode.Disposable {
 
   async attachToChat(context: TerminalChatContext): Promise<boolean> {
     try {
-      const capability = await this.capability();
-      if (!capability.available || !capability.adapter) return false;
+      // 入口已在 WebView 侧无条件显示；宿主探测失败时也要能交付，最差写剪贴板。
+      const detected = await this.capability();
+      const capability: ChatContextCapability =
+        detected.available && detected.adapter
+          ? detected
+          : { available: true, adapter: 'clipboard', host: detected.host };
 
       const isRdp = context.sessionKind === 'rdp';
       const name = context.sessionName || context.sessionId || t('终端', 'Terminal');

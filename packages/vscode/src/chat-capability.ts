@@ -126,10 +126,8 @@ export function detectChatCapability(input: CapabilityInput): ChatContextCapabil
     return { available: true, adapter: 'trae', host };
   }
 
-  if (isOfficialVsCode(host) && active.length === 0) {
-    return { available: false, host };
-  }
-
+  // 不要因为「官方 VSCode 没探测到 AI 扩展激活」就判否：不同 fork 的扩展激活
+  // 状态不可靠，入口已在 WebView 侧恒显示，这里也应尽量给出可用的 adapter。
   if (isOfficialVsCode(host)) {
     // 官方宿主：Copilot 走 workbench 聊天；Cline / Continue / Roo Code
     // 即便宿主也保留了 workbench 命令，仍应聚焦自己的输入框并粘贴。

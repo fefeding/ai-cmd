@@ -53,15 +53,27 @@ function post(msg: object): void {
   }
 }
 
-/** 是否显示「添加到 AI 对话」菜单（由扩展宿主的能力探测结果决定） */
+/**
+ * VSCode 宿主下始终开放「添加到 AI 对话」入口。
+ *
+ * 能力探测在不同 fork / 不同 AI 插件激活状态下极不稳定：命令或消息链任何一环
+ * 探测失败，都会把按钮整个藏掉，而按钮本身没有副作用。入口显示后，点击时由
+ * 扩展宿主按实际能力选择注入方式（最差写剪贴板让用户手动粘贴），因此这里
+ * 不再用探测结果决定可见性。
+ */
+function effectiveCapability(): ChatContextCapability {
+  return isVscodeThemeHost() ? { ...capability, available: true } : capability;
+}
+
+/** 是否显示「添加到 AI 对话」按钮：VSCode 宿主下恒显示 */
 export function isChatContextAvailable(): boolean {
-  return isVscodeThemeHost() && capability.available;
+  return isVscodeThemeHost();
 }
 
 /** 订阅能力变化，订阅时立即回调一次当前值 */
 export function onChatContextAvailability(cb: CapabilityListener): () => void {
   listeners.add(cb);
-  cb(capability);
+  cb(effectiveCapability());
   return () => listeners.delete(cb);
 }
 
@@ -86,7 +98,7 @@ export function initChatContextBridge(): void {
     };
     for (const listener of listeners) {
       try {
-        listener(capability);
+        listener(effectiveCapability());
       } catch {
         /* ignore */
       }

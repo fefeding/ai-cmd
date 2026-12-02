@@ -64,13 +64,16 @@ test('GUI 工具白名单：adb 与 rdp 会话各自只放行自己的工具', (
 // 宿主能力探测：命令优先，宿主名只作辅助
 // ---------------------------------------------------------------------------
 
-test('chat capability：官方 VSCode 无 AI 扩展时不开入口', () => {
+test('chat capability：官方 VSCode 无 AI 扩展时仍提供剪贴板兜底', () => {
   const result = detectChatCapability({
     commands: ['workbench.action.chat.open'],
     host: 'Visual Studio Code',
     activeExtensions: [],
   });
-  assert.equal(result.available, false);
+  // 入口在 WebView 侧恒显示，宿主探测不再因「无激活 AI 扩展」判否：
+  // 有聊天命令走 workbench-chat，否则至少退到 clipboard 写剪贴板。
+  assert.equal(result.available, true);
+  assert.ok(result.adapter === 'workbench-chat' || result.adapter === 'clipboard');
   assert.equal(isOfficialVsCode('Visual Studio Code'), true);
   assert.equal(isOfficialVsCode('Kiro'), false);
   assert.equal(isForkHost('Qoder 1.0'), true);
