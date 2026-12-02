@@ -1289,8 +1289,6 @@ function buildRestoreErrorHtml(title: string, message: string): string {
 }
 
 function buildHtml(url: string, title: string): string {
-  let iframeOrigin = '*';
-  try { iframeOrigin = new URL(url).origin; } catch { /* 保留通配符兜底 */ }
   const csp = [
     `default-src 'none';`,
     `img-src data: https: blob:;`,
@@ -1323,7 +1321,6 @@ function buildHtml(url: string, title: string): string {
 <script>
 (function () {
   var BASE = ${JSON.stringify(url)};
-  var IFRAME_ORIGIN = ${JSON.stringify(iframeOrigin)};
   var TITLE = ${JSON.stringify(title)};
   // 把面板身份写入持久化状态，窗口重载后由 WebviewPanelSerializer 取回并恢复
   try { vscode.setState({ src: BASE, base: TITLE, title: TITLE }); } catch (e) {}
@@ -1424,7 +1421,7 @@ function buildHtml(url: string, title: string): string {
     lastKey = key;
     document.documentElement.style.colorScheme = p.dark ? 'dark' : 'light';
     try {
-      if (frame && frame.contentWindow) frame.contentWindow.postMessage(p, IFRAME_ORIGIN);
+      if (frame && frame.contentWindow) frame.contentWindow.postMessage(p, '*');
     } catch (e) {}
   }
 
@@ -1436,8 +1433,11 @@ function buildHtml(url: string, title: string): string {
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d) return;
-    // 来自 iframe 的消息必须校验来源与目标源，避免 iframe 被导航后继续泄露桌面帧
-    if (frame && e.source === frame.contentWindow && IFRAME_ORIGIN !== '*' && e.origin !== IFRAME_ORIGIN) return;
+    // 只按 source 判断消息方向（来自 iframe vs 来自扩展宿主）。
+    // 不要用 e.origin 与 IFRAME_ORIGIN 比对：不同 VSCode fork 中 iframe 实际 origin
+    // 与 new URL(url).origin 常不一致，硬校验会把 aicmd-chat-context-request 等
+    // 桥接消息全部丢弃，导致「添加到 AI 对话」按钮集体消失。
+    var fromFrame = !!(frame && e.source === frame.contentWindow);
     // 应用页面就绪后主动拉取一次主题（首帧推送可能早于页面注册监听）
     if (d.type === 'aicmd-vscode-theme-request') {
       push(true);
@@ -1478,7 +1478,7 @@ function buildHtml(url: string, title: string): string {
     }
     if (d.type === 'aicmd-chat-context-capability') {
       try {
-        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*');
       } catch (err) {}
       return;
     }
@@ -1490,7 +1490,7 @@ function buildHtml(url: string, title: string): string {
     // 剪贴板结果：扩展宿主回传后转发回 iframe
     if (d.__aicmd_clipboard && (d.type === 'aicmd-clipboard-read-response' || d.type === 'aicmd-clipboard-write-response')) {
       try {
-        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*');
       } catch (err) {}
       return;
     }
@@ -1502,16 +1502,16 @@ function buildHtml(url: string, title: string): string {
     // 保存结果：扩展宿主 → iframe
     if (d.__aicmd_save && d.type === 'aicmd-save-file-response') {
       try {
-        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*');
       } catch (err) {}
       return;
     }
     // 本机桌面：iframe ↔ 扩展宿主双向转发（按消息来源区分方向）
     if (typeof d?.type === 'string' && d.type.indexOf('aicmd-desktop-') === 0) {
-      if (e.source === frame.contentWindow) {
+      if (fromFrame) {
         vscode.postMessage(d);
       } else {
-        try { if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN); } catch (err) {}
+        try { if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*'); } catch (err) {}
       }
       return;
     }
