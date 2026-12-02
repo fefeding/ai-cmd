@@ -233,6 +233,15 @@ export function activate(context: vscode.ExtensionContext): void {
     (connectionId?: unknown, name?: string, connectionType?: string) =>
       openTerminal(context, startPort, toId(connectionId), name, connectionType)
   );
+  register('aicmd.openLocalDesktop', () =>
+    openTerminal(
+      context,
+      startPort,
+      '__local_desktop__',
+      t('本机桌面', 'Local Desktop'),
+      'local-desktop'
+    )
+  );
   register('aicmd.refresh', () => treeProvider.refresh());
   register('aicmd.toggleGroup', (name?: unknown) => {
     if (typeof name === 'string') treeProvider.toggleGroup(name);
@@ -1446,6 +1455,11 @@ function buildHtml(url: string, title: string): string {
     }
     // 远程桌面全屏：iframe 无法直接调用扩展 API，转发请求给宿主执行窗口全屏
     if (d.type === 'aicmd-fullscreen-request') {
+      vscode.postMessage(d);
+      return;
+    }
+    // 本地 Shell 工具栏「打开本机桌面」：iframe → 宿主，直接开独立面板
+    if (d.type === 'aicmd-open-local-desktop') {
       vscode.postMessage(d);
       return;
     }

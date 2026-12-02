@@ -3,6 +3,7 @@
   "description": "AI remote-machine control for VS Code: an agent operates SSH terminals and Windows RDP desktops via shell commands and GUI clicks/typing, screen reading, file transfer, audit, log monitoring and batch ops.",
   "view.connections": "Connections",
   "command.openTerminal": "Open Connection (Terminal / Remote Desktop)",
+  "command.openLocalDesktop": "Open Local Desktop",
   "command.refresh": "Refresh Connections",
   "command.addConnection": "Add Connection",
   "command.editConnection": "Edit Connection",
