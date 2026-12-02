@@ -109,6 +109,7 @@ import {
   initChatContextBridge,
   onChatContextAvailability,
   attachTerminalToChat,
+  isChatContextAvailable,
 } from '@/utils/vscode-mcp';
 
 function isElectronIPC(): boolean {
@@ -142,7 +143,7 @@ const pressedKeys = new Set<string>();
 const pressedButtons = new Set<'left' | 'middle' | 'right'>();
 let ignoreBlurExit = false;
 let stopControlExit: (() => void) | null = null;
-const chatAvailable = ref(false);
+const chatAvailable = ref(isChatContextAvailable());
 const aiChatRef = ref<any>(null);
 const recordTimeText = computed(() => {
   const s = Math.floor(recordElapsed.value / 1000);

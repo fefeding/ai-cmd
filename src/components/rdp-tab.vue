@@ -122,6 +122,7 @@ import { bindAIShell, getAIBoundShell } from '@/service/ai';
 import {
   attachTerminalToChat,
   initChatContextBridge,
+  isChatContextAvailable,
   onChatContextAvailability,
 } from '@/utils/vscode-mcp';
 import { connectWithTunnelCapture } from '@/utils/rdp-ws-capture';
@@ -161,7 +162,7 @@ const aiSessionId = computed(() => `rdp-${props.tabId}`);
 const shellSessions = ref<any[]>([]);
 const boundShell = ref('');
 const shellLoading = ref(false);
-const chatAvailable = ref(false);
+const chatAvailable = ref(isChatContextAvailable());
 const pasteSinkRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const status = ref<'connecting' | 'connected' | 'disconnected' | 'error'>('connecting');

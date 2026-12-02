@@ -52,7 +52,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AIChat from '@/components/ai-chat/index.vue';
 import { AdbTransport } from '@/utils/adb-transport';
-import { attachTerminalToChat, onChatContextAvailability } from '@/utils/vscode-mcp';
+import { attachTerminalToChat, isChatContextAvailable, onChatContextAvailability } from '@/utils/vscode-mcp';
 import { saveBlob, timestampedFileName } from '@/utils/save-blob';
 import { toast } from '@/utils/toast';
 
@@ -83,7 +83,7 @@ const viewportEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const textToSend = ref('');
 const showAIChat = ref(false);
-const chatAvailable = ref(false);
+const chatAvailable = ref(isChatContextAvailable());
 const aiChatRef = ref<any>(null);
 const aiSessionId = computed(() => `adb-${props.tabId}`);
 

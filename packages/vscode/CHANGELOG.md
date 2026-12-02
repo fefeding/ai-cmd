@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.14
+
+- 修复 VSCode / Copilot 下点击「添加到 AI 对话」没有任何反应的问题。根因：`workbench.action.chat.open` 内部通过 `revealWidget()` 获取聊天 widget，**在聊天视图尚未创建时直接静默返回**，不报错也不弹窗。现在先显式打开聊天视图（`workbench.view.chat` 等），再用 `isPartialQuery` 预填上下文，并增加快速聊天（`workbench.action.quickChat`）兜底，确保对话框一定被打开。
+- 「添加到 AI 对话」按钮在 VSCode 宿主下改为**立即显示**（RDP / ADB / 本机桌面工具栏此前要等能力探测消息返回才出现，探测失败则一直不显示）。
+- 补充回归测试：模拟 Copilot 聊天视图未创建时 `chat.open` 静默无反应的场景，验证视图先显示、上下文后预填且不自动发送。
+
 ## 1.1.13
 
 - 修复 VSCode / Copilot 下点击「添加到 AI 对话」仍没有加入对话框的问题：`workbench.action.chat.open` 统一只传官方支持的 `query` / `isPartialQuery`，移除 `attachFiles` / `toolIds` 等非文档参数（部分宿主会因这些参数忽略打开请求）。

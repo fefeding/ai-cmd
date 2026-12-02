@@ -14,10 +14,28 @@ const compiledDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aicmd-ext-test-'));
 process.on('exit', () => fs.rmSync(compiledDir, { recursive: true, force: true }));
 let compiledSeq = 0;
 
+/** 可替换的 vscode API 桩：每个测试按需设置 commands / extensions / env */
+const vscodeStub = {
+  commands: { getCommands: async () => [], executeCommand: async () => undefined },
+  extensions: { all: [] },
+  env: { appName: 'Visual Studio Code', appHost: 'desktop' },
+  version: '1.99.0',
+};
+const vscodeStubPath = path.join(compiledDir, 'vscode-stub.cjs');
+fs.writeFileSync(vscodeStubPath, 'module.exports = globalThis.__aicmdVscodeStub;');
+
 function loadModule(rel) {
   const entry = path.join(__dirname, '..', 'packages', 'vscode', 'src', rel);
   const outfile = path.join(compiledDir, `module-${compiledSeq++}.cjs`);
-  esbuild.buildSync({ entryPoints: [entry], bundle: true, platform: 'node', format: 'cjs', outfile });
+  esbuild.buildSync({
+    entryPoints: [entry],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile,
+    alias: { vscode: vscodeStubPath },
+  });
+  globalThis.__aicmdVscodeStub = vscodeStub;
   return require(outfile);
 }
 
@@ -185,7 +203,62 @@ test('mcp.js stdio：支持 server/discover、逐请求版本校验与旧版 ini
     assert.equal(init.result.protocolVersion, '2025-06-18');
     assert.match(init.result.instructions, /destructive/i);
   } finally {
+
     child.kill();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Copilot 对话框打开：chat.open 在聊天视图尚未创建时会静默无反应
+// ---------------------------------------------------------------------------
+
+test('attachToChat：Copilot 聊天视图未创建时先显示视图，再预填上下文', async () => {
+  const { ChatContextBridge } = loadModule('mcp-bridge.ts');
+
+  // 复现 VSCode 源码行为：workbench.action.chat.open 内部 revealWidget() 在视图
+  // 尚未创建时返回 undefined 并直接 return —— 不抛错，也不打开任何对话框。
+  let viewRevealed = false;
+  const calls = [];
+  vscodeStub.commands.getCommands = async () => [
+    'workbench.action.chat.open',
+    'workbench.view.chat',
+  ];
+  vscodeStub.commands.executeCommand = async (id, args) => {
+    calls.push({ id, args });
+    if (id === 'workbench.view.chat') viewRevealed = true;
+    if (id === 'workbench.action.chat.open' && !viewRevealed) return undefined;
+    if (id === 'workbench.action.chat.open') {
+      assert.equal(args.isPartialQuery, true, '必须只预填不发送');
+      assert.ok(String(args.query).includes('AICmd'), 'query 需携带 AICmd 上下文');
+    }
+  };
+  vscodeStub.extensions.all = [{ id: 'GitHub.copilot-chat', isActive: true }];
+
+  const bridge = new ChatContextBridge();
+  assert.equal(await bridge.attachToChat({ sessionId: 's1', snapshot: 'hello', sessionKind: 'terminal' }), true);
+
+  const ids = calls.map((c) => c.id);
+  const revealIdx = ids.indexOf('workbench.view.chat');
+  const openIdx = ids.indexOf('workbench.action.chat.open');
+  assert.ok(revealIdx >= 0, '必须先显式打开聊天视图');
+  assert.ok(openIdx > revealIdx, 'chat.open 必须在视图显示之后执行');
+  assert.equal(ids.includes('workbench.action.quickChat'), false, '主路径成功时不应走快速聊天兜底');
+});
+
+test('attachToChat：chat.open 与视图命令都不可用时退到快速聊天，再不行写剪贴板', async () => {
+  const { ChatContextBridge } = loadModule('mcp-bridge.ts');
+  let clipboard = '';
+  vscodeStub.commands.getCommands = async () => ['workbench.action.chat.open'];
+  vscodeStub.commands.executeCommand = async (id, args) => {
+    if (id === 'workbench.action.chat.open') throw new Error('not found');
+    if (id === 'workbench.action.quickChat') return undefined;
+  };
+  vscodeStub.extensions.all = [{ id: 'GitHub.copilot-chat', isActive: true }];
+  vscodeStub.env.clipboard = { writeText: async (t) => { clipboard = t; }, readText: async () => clipboard };
+
+  const bridge = new ChatContextBridge();
+  assert.equal(await bridge.attachToChat({ sessionId: 's2', snapshot: 'x', sessionKind: 'terminal' }), true);
+  assert.equal(clipboard, '', '快速聊天成功时不应只写剪贴板');
+});
+

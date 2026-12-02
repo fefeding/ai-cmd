@@ -46,6 +46,62 @@ function activeAiChatExtensions(): string[] {
     .map((extension) => extension.id.toLowerCase());
 }
 
+/** 宿主中用于「打开聊天视图」的命令，按优先级尝试；不同 fork / 版本的 id 不同。 */
+const CHAT_VIEW_COMMANDS = [
+  'workbench.view.chat',
+  'workbench.panel.chat.view.copilot',
+  'workbench.panel.chat.view.github.copilot-chat',
+];
+
+/**
+ * 打开通用 AI 对话框并把 text 预填到输入框（不自动发送）。
+ *
+ * 单独执行 workbench.action.chat.open 在部分宿主（尤其 Copilot）会静默无反应：
+ * 该命令内部用 revealWidget() 取聊天 widget，若聊天视图从未创建过则返回
+ * undefined 并直接 return，不报错也不弹窗。因此这里先显式把聊天视图打开，
+ * 再用 isPartialQuery 预填；最后用快速聊天（workbench.action.chat.open
+ * 的 quick 模式入口 workbench.action.quickChat）兜底，确保对话框一定出现。
+ */
+async function openWorkbenchChat(text: string): Promise<void> {
+  const commands = await vscode.commands.getCommands(true);
+  const has = (id: string) => commands.includes(id);
+  const errors: unknown[] = [];
+
+  // 1) 先把聊天视图/面板显示出来，保证后续 chat.open 能拿到 widget。
+  for (const id of CHAT_VIEW_COMMANDS) {
+    if (!has(id)) continue;
+    try {
+      await vscode.commands.executeCommand(id);
+      break;
+    } catch (e) {
+      errors.push(e);
+    }
+  }
+
+  // 2) 预填上下文：isPartialQuery 只写入输入框，不发送。
+  try {
+    await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
+      query: text,
+      isPartialQuery: true,
+    });
+    return;
+  } catch (e) {
+    errors.push(e);
+  }
+
+  // 3) 兜底：快速聊天浮层，接受 query 且同样不自动发送。
+  try {
+    await vscode.commands.executeCommand('workbench.action.quickChat', { query: text });
+    return;
+  } catch (e) {
+    errors.push(e);
+  }
+
+  throw new Error(
+    errors.map((e) => (e as Error)?.message || String(e)).join('; ') || 'workbench chat open failed'
+  );
+}
+
 /**
  * 多编辑器对话上下文桥接（扩展宿主侧）。
  *
@@ -566,22 +622,13 @@ export class ChatContextBridge implements vscode.Disposable {
           return true;
 
         case 'workbench-chat':
-          // 官方 workbench.action.chat.open 只接受 query/isPartialQuery；
-          // attachFiles/toolIds 等非文档参数会让部分宿主（含 Copilot）打不开对话框。
-          // query 必须带实际内容，避免部分 fork 对空 query 打开后输入框是空的。
-          await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-            query: text,
-            isPartialQuery: true,
-          });
+          await openWorkbenchChat(text);
           return true;
 
         case 'clipboard-focus':
           if (!capability.focusCommand) {
             // 聚焦命令探测不到也要打开对话框，不能让按钮点击后毫无反应。
-            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: text,
-              isPartialQuery: true,
-            });
+            await openWorkbenchChat(text);
             return true;
           }
           await vscode.env.clipboard.writeText(text);
@@ -593,10 +640,7 @@ export class ChatContextBridge implements vscode.Disposable {
           // 探测不到专用聊天命令时，也要先尝试打开通用 AI 对话框并带上上下文，
           // 而不是只写剪贴板——用户点「添加到 AI 对话」就是期望对话框被打开。
           try {
-            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: text,
-              isPartialQuery: true,
-            });
+            await openWorkbenchChat(text);
             return true;
           } catch {
             // 宿主确实没有通用聊天命令，退化为写剪贴板并提示手动粘贴。
