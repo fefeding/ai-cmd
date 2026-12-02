@@ -16,7 +16,8 @@
 |---|---|
 | **SSH & local terminal** | Full xterm.js terminal (256 colors, tabs, auto-reconnect) over `ssh2` / `node-pty` |
 | **Windows remote desktop (RDP)** | Graphical desktop via in-browser IronRDP-WASM — **no guacd, no local RDP client, no third-party software on the target**. Mouse/keyboard, fullscreen, clipboard sync and file transfer. |
-| **AI agent that operates the machine** | Two control modes in one agent: **shell control** — reads terminal output, runs commands / scripts and iterates until done; **GUI control** — sees the Windows desktop, reads on-screen text (OCR / clipboard), clicks, types, opens URLs and transfers files via the 12 `rdp_*` tools. Works in the built-in chat and via **Add to AI Chat** in your editor chat. OpenAI-compatible function calling (OpenAI / DeepSeek / Qwen / any compatible endpoint). |
+| **Local desktop (same machine)** | From a connected Local Shell, open a view of the machine running AICmd — view-only by default, explicit control mode on click, `Esc` to release. Not a saved connection. |
+| **AI agent that operates the machine** | Two control modes in one agent: **shell control** — reads terminal output, runs commands / scripts and iterates until done; **GUI control** — sees the Windows desktop or an Android phone screen, reads on-screen text (OCR / clipboard), clicks / taps, types, opens URLs and transfers files via the 16 `rdp_*` tools and 7 `adb_*` tools. Works in the built-in chat and via **Add to AI Chat** in your editor chat. OpenAI-compatible function calling (OpenAI / DeepSeek / Qwen / any compatible endpoint). |
 | **Skills** | Built-in ops playbooks plus your own `/skill` markdown playbooks |
 | **File transfer** | SFTP upload / download, `rz` / `sz` ZMODEM with a native Save As dialog, and RDP CLIPRDR file copy — copy files locally and `Ctrl/Cmd + V` into the remote desktop, or use the toolbar upload / download buttons |
 | **Command audit & replay** | Every AI-executed command is recorded with output, duration and status; timeline, statistics and JSON / CSV export |
@@ -30,6 +31,7 @@
 
 1. Install the extension (from the Marketplace, or `code --install-extension fefeding.vscode-aicmd`), then click the **AICmd** icon in the Activity Bar.
 2. Click **Open Local Shell** for a local terminal, or **+** to add a connection:
+   - **Local Desktop**: once the Local Shell is connected, the toolbar shows **Open Local Desktop** when the backend supports it. It opens view-only; click **Control local desktop** to take over input and press `Esc` to release.
    - **SSH**: host, port (22), password / private key → opens a terminal;
    - **Windows Remote Desktop (RDP)**: host, port (3389), username / password → opens a graphical desktop.
    Click a connection in the view to open it.
@@ -50,12 +52,14 @@ No separate AICmd installation is needed — the distributed extension ships its
 ```
 VSCode Extension Host
   └─ child process: node server.js --port <random free port>   (reuses project root backend, bound to 127.0.0.1)
-        ├─ REST API        /api/**
-        ├─ Terminal WS     /ws/terminal   (JSON protocol, ssh2 / node-pty)
-        └─ RDP tunnel WS   /ws/rdp        (binary RDCleanPath bytes → Windows:3389)
+        ├─ REST API           /api/**
+        ├─ Terminal WS        /ws/terminal      (JSON protocol, ssh2 / node-pty)
+        ├─ RDP tunnel WS      /ws/rdp           (binary RDCleanPath bytes → Windows:3389)
+        └─ Local desktop WS   /ws/local-desktop (frames + input for the machine running AICmd)
   └─ WebView (iframe → http://127.0.0.1:<port>/)   (same-origin front-end SPA)
         ├─ SSH / local → xterm.js terminal
-        └─ RDP        → IronRDP-WASM (browser-side RDP stack + Canvas render)
+        ├─ RDP        → IronRDP-WASM (browser-side RDP stack + Canvas render)
+        └─ Local      → desktop frames + explicit control-mode input
 ```
 
 - The backend runs as a **child process** that reuses the project root's `server.js`, so all features are reused unchanged.
@@ -69,6 +73,7 @@ VSCode Extension Host
 - A published build of the extension already includes its own front-end, backend runtime and RDP WASM module — **no separate AICmd install, no guacd, no RDP client is required**. Only source development needs a locally built project, see [Local Development](#local-development).
 - Node.js available to launch the backend. The extension locates a `node` binary automatically (see [Environment Variables](#environment-variables)); you normally do not need to set anything.
 - For RDP: the target Windows has **Remote Desktop enabled** and port **3389** reachable. The extension's WASM RDP client handles the rest.
+- For Local Desktop on macOS: grant **Screen Recording** and **Accessibility** to the app running the backend (Node.js / VS Code / CodeBuddy / Terminal), then restart it. Do not run the service with `sudo`. A production server must set `AICMD_LOCAL_DESKTOP=1` to expose it; Vite dev mode enables it by default.
 
 ## Installing the Extension
 
@@ -147,6 +152,12 @@ Click the 🤖 button in the RDP toolbar to open the built-in AI chat; the ⚙�
 
 **Desktop tools**: this chat and an editor chat bound with **Add to AI Chat** on the RDP panel share the same 12 tools and the same result format. `rdp_screenshot` (with optional `quality`/`region`), `rdp_click`, `rdp_type`, `rdp_key`, `rdp_scroll`, `rdp_clipboard`, `rdp_upload` cover observation and input; `rdp_open_url`, `rdp_paste`, `rdp_batch` and `rdp_wait_for` are one-call composites; `rdp_wait` is a fixed sleep. Screenshots reach the model as images (MCP image content / next-turn image attachment), not as base64 text. `rdp_batch` reports `failedIndex` plus the steps that already ran; `rdp_wait_for` reports `stable=false` with a reason when the screen keeps animating. `rdp_open_url` opens the URL **on the remote machine**. Detaching invalidates all tools. See the root README for the full tool table.
 
+### Local Desktop
+
+Open a **Local Shell**, then click **Open Local Desktop** in its toolbar when the backend advertises support. The desktop opens in **view-only** mode; clicking **Control local desktop** takes over the mouse and keyboard, and the exit button or `Esc` releases them. In the packaged Electron app, entering control mode minimizes the AICmd window so screen capture does not include its own preview; `Esc` restores it.
+
+The local desktop panel has the same built-in AI chat and **Add to AI Chat** support as RDP, with the control channel registered as a desktop GUI session. A failed session never auto-retries: fix permissions if needed and click **Reconnect** manually. Local Desktop is not shown in the connection editor or the saved-connection tree.
+
 ### Manage connections
 
 All connection management reuses the same backend and storage as the desktop / CLI app:
@@ -175,7 +186,7 @@ In a connected AICmd terminal, right-click and choose **Add to AI Chat**:
 
 1. Selected terminal text (or the most recent 200 lines when nothing is selected) is inserted into the chat input as an `@Terminal` context chip; nothing is sent automatically.
 2. That terminal is exclusively bound to this conversation. A terminal indicator appears in the VSCode status bar; click it to detach.
-3. The bound terminal's channel info travels with the reference as `[channel]` (session / connection / machine), `[bridge]` (one-shot command), `[tools]`, and `[valid]`. **No user-level MCP config is written**; disabling the extension or detaching leaves nothing behind.
+3. The bound terminal's channel info travels with the reference as `[channel]` (session / connection / machine), `[mcp]` (temporary stdio MCP entry carried by the reference), `[bridge]` (one-shot command), `[tools]`, and `[valid]`. **No MCP config is written or modified**; after a service restart or port change, just attach the terminal again. Disabling the extension or detaching leaves nothing behind.
 4. The AI gets AICmd tools. You can now ask something like "show me the nginx site config" — the AI checks the machine, reads the screen, runs commands, and summarizes the result.
 
 **Tool choice**: prefer tools registered by the host — native VSCode uses `aicmd_sessionInfo`, `aicmd_sessionRead`, `aicmd_sessionExec`, `aicmd_sessionOutput`, `aicmd_sessionInterrupt`, `aicmd_sessionDetach` (reference with `#aicmdExec`); other editors use `session_info`, `session_read`, `session_exec`, `session_output`, `session_interrupt`, `session_detach`. Read truncated output in chunks instead of rerunning the command.
@@ -196,15 +207,18 @@ node "<extension-dir>/dist/mcp.js" --call rdp_screenshot '{}'
 
 Tool names are normalized internally (`rdp_screenshot` → `screenshot`), so both forms work. The bridge prints the screenshot path as text; MCP clients get the image as image content. The same tools are available in the RDP panel's built-in AI chat.
 
+**Android phones**: right-click an ADB panel and choose **Add to AI Chat** to bind the phone. The reference lists the `adb_*` tools (`adb_screenshot` / `adb_tap` / `adb_swipe` / `adb_input` / `adb_key` / `adb_shell` / `adb_wait`), e.g. `node "<extension-dir>/dist/mcp.js" --call adb_tap '{"x":300,"y":600}'`. Desktop-only and Android-only tools are strictly separated by the bound session type.
+
 - Trae: attaches a terminal payload to Cascade through `workbench.action.chat.icube.open`.
 - Stock VSCode 1.105+: adds the bound terminal as a single file reference named after the connection, with no extra prompt text; older versions fall back to a tool reference or the text snapshot.
 - Cursor and Windsurf: prefill the chat input with `workbench.action.chat.open`; nothing is sent automatically.
 - Cline, Continue and Roo Code: focus the plugin's chat input and paste the snapshot; nothing is sent automatically.
+- Kiro / Qoder and other new forks: reuse `workbench.action.chat.open` when present; if no chat command can be discovered, the context (including tool names) is copied to the clipboard with a prompt to paste it manually.
 - In stock VSCode the menu appears only after one of those AI chat extensions is active. If the plugin is started later, the menu appears without reloading the terminal.
 - The snapshot is captured when you click the menu item; choose the action again to refresh it.
 - Tongyi Lingma: use the tool names or the `[bridge]` command in the reference while in agent mode. Its MCP limit is 10 servers; this plugin occupies only a temporary entry and writes no config file.
 
-**Safety boundaries**: only one terminal is bound at a time; commands are typed into your visible interactive shell and audited; dangerous commands are blocked; tools themselves receive no session/connection id — channel info is only carried by this reference and becomes invalid on detach. Press Ctrl+C in the terminal or click the status bar terminal indicator to detach at any time.
+**Safety boundaries**: only one terminal is bound at a time; commands are typed into your visible interactive shell and audited; dangerous commands are blocked; tools themselves receive no session/connection id — channel info is only carried by this reference and becomes invalid on detach. Press Ctrl+C in the terminal or click the status bar terminal indicator to detach at any time. **The blocklist is not exhaustive**: before irreversible operations (`rm`, overwrite, format, chmod, package removal, database writes), the AI should read the screen and explain the concrete impact in its reply first; tools registered natively in VSCode also show a confirmation prompt.
 
 ### File download (sz / ZMODEM)
 
@@ -212,7 +226,7 @@ When a terminal session triggers a file download (e.g. `sz file`), the WebView p
 
 ### Stopping the backend
 
-The backend child process starts on demand and **stops automatically** when all AICmd WebView panels are closed (and no editor panel is open). It also stops when the extension is deactivated. If the backend crashes unexpectedly, all panels close and an error notification is shown; re-open a connection to restart it.
+The backend child process starts on demand and stops when all AICmd WebView panels are closed (or the extension is deactivated). An AI-chat attachment always ends with its session: closing the panel detaches the terminal, and the next MCP call returns "not bound" until the user attaches a session again. If the backend crashes unexpectedly, all panels close and an error notification is shown; re-open a connection to restart it.
 
 ## Settings
 

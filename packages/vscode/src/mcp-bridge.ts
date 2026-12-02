@@ -4,6 +4,16 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { isChinese, t } from './i18n';
 import type { ServerLauncher } from './server-launcher';
+import {
+  CHAT_COMMANDS as COMMANDS,
+  detectChatCapability,
+  isAiChatExtension,
+  isOfficialVsCode,
+  normalizeHost,
+} from './chat-capability';
+
+export type { ChatAdapter, ChatContextCapability } from './chat-capability';
+import type { ChatContextCapability } from './chat-capability';
 
 /** 终端页发给扩展宿主的对话上下文（纯扩展侧，不经过后端 MCP）。 */
 export interface TerminalChatContext {
@@ -24,28 +34,6 @@ export interface TerminalChatContext {
   /** 宿主支持 vscode.lm.registerTool，原生工具已经注册 */
   nativeTools?: boolean;
 }
-
-export type ChatAdapter =
-  | 'codebuddy'
-  | 'trae'
-  | 'workbench-chat'
-  | 'clipboard-focus';
-
-/** 扩展宿主探测到的 AI 对话能力；WebView 据此决定是否显示菜单。 */
-export interface ChatContextCapability {
-  available: boolean;
-  adapter?: ChatAdapter;
-  /** clipboard-focus 适配器用来聚焦输入框的命令 */
-  focusCommand?: string;
-  host?: string;
-}
-
-const COMMANDS = {
-  codebuddy: 'tencentcloud.codingcopilot.codeAction',
-  trae: 'workbench.action.chat.icube.open',
-  workbenchChat: 'workbench.action.chat.open',
-  paste: 'editor.action.clipboardPasteAction',
-};
 
 /** 原生 VSCode 中代表「已绑定终端」的单个工具引用（package.json 中声明）。 */
 const NATIVE_TOOL_REFERENCE_ID = 'aicmd_sessionInfo';
@@ -73,6 +61,7 @@ function terminalReferenceFile(name: string, target: string, kind: 'terminal' | 
         ...(kind === 'rdp'
           ? ['- rdp_screenshot：截图并保存到本地文件', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload：操作桌面']
           : []),
+        '- 破坏性操作前先用 aicmd_sessionRead 查看屏幕，并在回复中说明具体影响；黑名单不是全部保护。',
         '- aicmd_sessionInfo：查看终端信息',
         '- aicmd_sessionRead：读取当前屏幕',
         '- aicmd_sessionExec：在用户可见终端执行命令（带审计）',
@@ -91,6 +80,7 @@ function terminalReferenceFile(name: string, target: string, kind: 'terminal' | 
         ...(kind === 'rdp'
           ? ['- rdp_screenshot: capture screen to a local file', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload: operate the GUI']
           : []),
+        '- Before destructive actions, use aicmd_sessionRead to inspect and explain the concrete impact in your reply; the blocklist is not exhaustive.',
         '- aicmd_sessionInfo: terminal info',
         '- aicmd_sessionRead: read the current screen',
         '- aicmd_sessionExec: run a command in the visible terminal (audited)',
@@ -102,66 +92,14 @@ function terminalReferenceFile(name: string, target: string, kind: 'terminal' | 
   return vscode.Uri.file(file);
 }
 
-/** 原生 VSCode 下，只有这些 AI 对话插件激活时才开放入口。 */
-const AI_CHAT_EXTENSION_IDS = [
-  'github.copilot-chat',
-  'saoudrizwan.claude-dev',
-  'continue.continue',
-  'rooveterinaryinc.roo-cline',
-  'anthropic.claude-code',
-  'openai.chatgpt',
-];
-const AI_CHAT_EXTENSION_HINT =
-  /(copilot-chat|coding-copilot|codingcopilot|codebuddy|cline|continue|genie|windsurf|codeium|cursor|trae|anthropic|claude|chatgpt)/i;
-
-interface FocusAdapter {
-  id: string;
-  command: string;
-  matches: (extensionId: string) => boolean;
-}
-
-const FOCUS_ADAPTERS: FocusAdapter[] = [
-  {
-    id: 'cline',
-    command: 'cline.focusChatInput',
-    matches: (id) => id.includes('claude-dev') || id.includes('cline'),
-  },
-  {
-    id: 'continue',
-    command: 'continue.focusContinueInput',
-    matches: (id) => id.startsWith('continue.'),
-  },
-  {
-    id: 'roo-code',
-    command: 'roo-cline.focusInput',
-    matches: (id) => id.includes('roo-cline') || id.includes('roo-code'),
-  },
-];
-
 function hostName(): string {
   const env = vscode.env as any;
-  return `${env?.appName || ''} ${env?.appHost || ''}`.toLowerCase();
-}
-
-function isForkHost(name: string): boolean {
-  return ['codebuddy', 'trae', 'cursor', 'windsurf', 'zcode'].some((token) =>
-    name.includes(token)
-  );
-}
-
-function isOfficialVsCode(name: string): boolean {
-  return !isForkHost(name) && (name.includes('visual studio code') || /\bvscode\b/.test(name));
+  return `${env?.appName || ''} ${env?.appHost || ''}`;
 }
 
 function activeAiChatExtensions(): string[] {
   return vscode.extensions.all
-    .filter((extension) => {
-      const id = extension.id.toLowerCase();
-      return (
-        extension.isActive &&
-        (AI_CHAT_EXTENSION_IDS.includes(id) || AI_CHAT_EXTENSION_HINT.test(id))
-      );
-    })
+    .filter((extension) => extension.isActive && isAiChatExtension(extension.id))
     .map((extension) => extension.id.toLowerCase());
 }
 
@@ -316,7 +254,8 @@ export class McpToolBridge implements vscode.Disposable {
     const register = (
       name: string,
       message: string,
-      run: (input: any) => Promise<string>
+      run: (input: any) => Promise<string>,
+      confirm?: string
     ) => {
       this.toolDisposables.push(
         lm.registerTool(name, {
@@ -332,7 +271,17 @@ export class McpToolBridge implements vscode.Disposable {
               ]);
             }
           },
-          prepareInvocation: () => ({ invocationMessage: message }),
+          prepareInvocation: () => ({
+            invocationMessage: message,
+            ...(confirm
+              ? {
+                  confirmationMessages: {
+                    title: message,
+                    message: new vscode.MarkdownString(confirm),
+                  },
+                }
+              : {}),
+          }),
         })
       );
     };
@@ -354,7 +303,10 @@ export class McpToolBridge implements vscode.Disposable {
         timeoutMs: Number.isFinite(Number(input.timeoutMs)) ? Number(input.timeoutMs) : undefined,
       });
       return this.formatNativeExecResult(result);
-    });
+    }, t(
+      '命令将输入到用户可见的 AICmd 终端并执行（带审计）。破坏性操作请先说明具体影响；高危命令会被拦截。',
+      'This command will be typed into the visible AICmd terminal and audited. Explain the concrete impact of destructive operations first; high-risk commands are blocked.'
+    ));
     register('aicmd_sessionOutput', t('读取 AICmd 剩余输出', 'Reading remaining AICmd output'), async (input) => {
       const offset = Number(input.offset);
       const length = Number(input.length);
@@ -581,48 +533,11 @@ export class McpToolBridge implements vscode.Disposable {
 export class ChatContextBridge implements vscode.Disposable {
   async capability(): Promise<ChatContextCapability> {
     try {
-      const commands = new Set(await vscode.commands.getCommands(true));
-      const host = hostName();
-
-      // 原生 VSCode：未启动 AI 对话插件时不显示入口。
-      const active = activeAiChatExtensions();
-      if (isOfficialVsCode(host) && active.length === 0) {
-        return { available: false, host };
-      }
-
-      if (commands.has(COMMANDS.codebuddy)) {
-        return { available: true, adapter: 'codebuddy', host };
-      }
-      if (commands.has(COMMANDS.trae)) {
-        return { available: true, adapter: 'trae', host };
-      }
-      if (isOfficialVsCode(host)) {
-        if (
-          active.some((id) => id.includes('copilot-chat')) &&
-          commands.has(COMMANDS.workbenchChat)
-        ) {
-          return { available: true, adapter: 'workbench-chat', host };
-        }
-        for (const plugin of FOCUS_ADAPTERS) {
-          if (
-            active.some(plugin.matches) &&
-            commands.has(plugin.command) &&
-            commands.has(COMMANDS.paste)
-          ) {
-            return {
-              available: true,
-              adapter: 'clipboard-focus',
-              focusCommand: plugin.command,
-              host,
-            };
-          }
-        }
-      }
-      // Cursor / Windsurf 及其它 VSCode 分支通常保留 workbench 聊天命令。
-      if (commands.has(COMMANDS.workbenchChat)) {
-        return { available: true, adapter: 'workbench-chat', host };
-      }
-      return { available: false, host };
+      return detectChatCapability({
+        commands: await vscode.commands.getCommands(true),
+        host: normalizeHost(hostName()),
+        activeExtensions: activeAiChatExtensions(),
+      });
     } catch {
       return { available: false };
     }
@@ -736,6 +651,18 @@ export class ChatContextBridge implements vscode.Disposable {
           await vscode.env.clipboard.writeText(text);
           await vscode.commands.executeCommand(capability.focusCommand);
           await vscode.commands.executeCommand(COMMANDS.paste);
+          return true;
+
+        case 'clipboard':
+          // Kiro / Qoder 等新 fork 可能没有可探测的聊天命令；至少把带工具信息的
+          // 上下文放进剪贴板，由用户粘贴到自己的 AI 对话里。
+          await vscode.env.clipboard.writeText(text);
+          vscode.window.showInformationMessage(
+            t(
+              'AICmd 上下文已复制，请粘贴到 AI 对话框后再提问。',
+              'AICmd context copied. Paste it into your AI chat before asking.'
+            )
+          );
           return true;
 
         default:

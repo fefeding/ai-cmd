@@ -51,11 +51,13 @@ function fakePeer(service, sessionId, responder) {
   return { ws, sent, cancelled };
 }
 
-test('RDP 工具定义：name/method 一一对应，前缀归一化可被两种写法命中', () => {
-  const methods = new Set(RDP_TOOLS.map((tool) => tool.method));
-  assert.equal(methods.size, RDP_TOOLS.length, 'method 不应重复');
+test('RDP 工具定义：name 唯一，前缀归一化可被两种写法命中', () => {
+  const names = new Set(RDP_TOOLS.map((tool) => tool.name));
+  // 允许的别名：adb_screenshot / rdp_screenshot 等故意共享同一个原子 method，
+  // 因此只要求工具名唯一，不再要求 method 唯一。
+  assert.equal(names.size, RDP_TOOLS.length, '工具名不应重复');
   for (const tool of RDP_TOOLS) {
-    assert.equal(tool.name, `rdp_${tool.method}`);
+    assert.match(tool.name, /^(rdp|adb)_/);
     assert.equal(normalizeRdpMethod(tool.name), tool.method);
     assert.equal(normalizeRdpMethod(tool.method), tool.method);
     assert.equal(isRdpToolName(tool.name), true);
@@ -63,6 +65,7 @@ test('RDP 工具定义：name/method 一一对应，前缀归一化可被两种�
   assert.equal(normalizeRdpMethod('rdp_bogus'), undefined);
   assert.equal(isRdpToolName('rdp_bogus'), false);
   assert.match(supportedMethodsText(), /rdp_screenshot/);
+  assert.match(supportedMethodsText(), /adb_screenshot/);
 });
 
 test('RdpControlService 组合方法展开为原子调用，并拒绝未知/嵌套方法', async () => {
@@ -283,7 +286,7 @@ test('McpBridgeService 截图落盘固定路径（私有目录、0600），返�
     assert.deepEqual(failed.results, [{ index: 0, method: 'click', ok: false, error: 'boom' }]);
     assert.equal(auditLogs.at(-1).status, 'error');
 
-    await assert.rejects(() => service.rdp('nope', {}, 1000), /Unknown RDP method/);
+    await assert.rejects(() => service.rdp('nope', {}, 1000), /Unknown .* method/);
   } finally {
     process.env.AICMD_DATA_DIR = previousDir;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -401,7 +404,7 @@ test('mcp.js stdio：截图以 MCP image content 返回，未知 RDP 工具给�
       call(2, 'rdp_bogus');
       const reply2 = await waitFor(2);
       assert.equal(reply2.result?.isError, true);
-      assert.match(reply2.result.content[0].text, /Unknown RDP tool.*Supported: rdp_screenshot/);
+      assert.match(reply2.result.content[0].text, /Unknown .* tool.*Supported: rdp_screenshot/);
     } finally {
       child.kill();
     }
@@ -446,8 +449,8 @@ test('内置 Agent 的 rdp_* 工具：摘要文本与 MCP 一致，多图入队�
       },
     };
     const service = new AIService(undefined, undefined, undefined, fakeControl);
-    const registered = service.toolRegistry.listNames().filter((n) => n.startsWith('rdp_'));
-    assert.deepEqual(registered.sort(), RDP_TOOLS.map((t) => t.name).sort(), '内置 Agent 必须注册与 MCP 完全相同的 rdp_* 工具集');
+    const registered = service.toolRegistry.listNames().filter((n) => n.startsWith('rdp_') || n.startsWith('adb_'));
+    assert.deepEqual(registered.sort(), RDP_TOOLS.map((t) => t.name).sort(), '内置 Agent 必须注册与 MCP 完全相同的 GUI 工具集');
 
     const toolCall = (name, args) => service.rdpToolCall('ai-1', name, args, 5000);
 

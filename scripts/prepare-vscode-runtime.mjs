@@ -139,6 +139,45 @@ function postProcessPrebuilds(ptyDir) {
   }
 }
 
+const NUT_PLATFORM_KEY = process.platform === 'win32'
+  ? 'win32'
+  : process.platform === 'darwin'
+    ? 'darwin'
+    : process.platform === 'linux' ? 'linux' : '';
+
+/**
+ * nut-js 的后处理：它不像 node-pty 那样有 prebuilds/<platform-arch>/，
+ * 原生二进制位于 libnut-<platform>/build/Release/libnut.node。
+ * 通用 vsix 默认保留三平台；仅显式裁剪时删除其他平台包。
+ */
+function postProcessNutModules(nutDir) {
+  if (!existsSync(nutDir)) return;
+  const kept = [];
+  for (const entry of readdirSync(nutDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const platformMatch = /^libnut-(darwin|linux|win32)$/.exec(entry.name);
+    if (PRUNE_PREBUILDS && platformMatch && platformMatch[1] !== NUT_PLATFORM_KEY) {
+      rmSync(join(nutDir, entry.name), { recursive: true, force: true });
+      continue;
+    }
+    kept.push(entry.name);
+    const releaseDir = join(nutDir, entry.name, 'build', 'Release');
+    if (!existsSync(releaseDir)) continue;
+    for (const file of listFiles(releaseDir)) {
+      if (file.endsWith('.pdb')) {
+        unlinkSync(file);
+      } else if (file.endsWith('.node')) {
+        try { chmodSync(file, 0o755); } catch { /* Windows 忽略 */ }
+      }
+    }
+  }
+  console.log(
+    '[prepare-vscode-runtime] @nut-tree-fork 模块: ' +
+      (kept.join(', ') || '(无)') +
+      (PRUNE_PREBUILDS ? `（已裁剪为 ${NUT_PLATFORM_KEY}）` : '（全平台保留）')
+  );
+}
+
 // ============ node_modules 瘦身 ============
 // node_modules 里大量文件运行时用不到（README / CHANGELOG / 测试 / sourcemap …）。
 // 后端 JS 依赖已全部内联进 server.js，这里只针对残留的原生依赖做清理；
@@ -265,7 +304,15 @@ await build({
   // 注意：'.node' 原生二进制不能被 esbuild 打包（无对应 loader），必须 external。
   // 典型如 ssh2 自带的 sshcrypto.node —— 其 require 本身包在 try/catch 中
   // （ssh2/lib/protocol/crypto.js），缺失时自动降级为纯 JS 加密，不影响 SSH 功能。
-  external: ['node-pty', 'cpu-features', '*.node'],
+  external: [
+    'node-pty',
+    'cpu-features',
+    // nut-js 的动态平台加载依赖包目录结构，必须从 runtime/node_modules 解析，
+    // 不能被 esbuild 打进单文件；.node 二进制本身也无法打包。
+    '@nut-tree-fork/nut-js',
+    '@nut-tree-fork/*',
+    '*.node',
+  ],
   // 注入打包标记：server.js 内的构建产物校验会据此跳过（dist/server 已被内联删除）
   define: { 'process.env.AICMD_BUNDLED': '"1"' },
   minify: true,
@@ -295,7 +342,10 @@ const runtimePkg = {
   // 标记：后端已打包为单文件，扩展宿主（server-launcher.ts）据此跳过
   // dist/server/index.js 的存在性预检（该目录已内联并被删除）
   aicmdBundled: true,
-  dependencies: { 'node-pty': rootPkg.dependencies['node-pty'] },
+  dependencies: {
+    'node-pty': rootPkg.dependencies['node-pty'],
+    '@nut-tree-fork/nut-js': rootPkg.dependencies['@nut-tree-fork/nut-js'],
+  },
 };
 writeFileSync(
   join(runtimeDir, 'package.json'),
@@ -330,5 +380,13 @@ else
   console.warn(
     '[prepare-vscode-runtime] 警告：runtime 内缺少 node-pty，本地 Shell 将降级。'
   );
+
+// 6.5) 本机桌面原生模块（nut-js / libnut）：保留包内预编译二进制
+const nutDir = join(runtimeDir, 'node_modules', '@nut-tree-fork');
+if (existsSync(nutDir)) {
+  postProcessNutModules(nutDir);
+} else {
+  console.warn('[prepare-vscode-runtime] 警告：缺少 @nut-tree-fork，本机桌面功能不可用。');
+}
 
 console.log('[prepare-vscode-runtime] runtime prepared at ' + runtimeDir);

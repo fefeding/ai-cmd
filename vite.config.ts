@@ -283,6 +283,30 @@ const config = defineConfig({
                     const rdpWss = new WebSocket.Server({ noServer: true, maxPayload: Math.ceil(devUploadLimitBytes * 1.4) });
                     console.log('[WS] WebSocket server (noServer) ready for /ws/rdp');
 
+                    // 本机桌面（需 AICMD_LOCAL_DESKTOP=1），与终端/RDP 共用 upgrade 分流。
+                    // 加载失败降级为 no-op，不能影响已有终端/RDP。
+                    let localDesktop: { handleUpgrade: (req: any, socket: any, head: any) => boolean } = {
+                        handleUpgrade: () => false,
+                    };
+                    try {
+                        localDesktop = require('./dist/server/utils/local-desktop-ws.js').createLocalDesktopWs({
+                            // 开发模式默认开启本机桌面，显式 AICMD_LOCAL_DESKTOP=0 才关闭；
+                            // 生产 server.js 仍保持 AICMD_LOCAL_DESKTOP=1 显式 opt-in。
+                            enabled: process.env.AICMD_LOCAL_DESKTOP !== '0',
+                        });
+                    } catch (err: any) {
+                        console.warn('[LocalDesktop] disabled, failed to load module:', err?.message || String(err));
+                    }
+
+                    // Android 设备（adb）：帧契约与本机桌面一致，独立路径避免混用
+                    const adbWs = require('./dist/server/utils/adb-ws.js').createAdbWs({
+                        enabled: true,
+                        resolveConnection: async (id: string) => {
+                            try { return await connectionService!.getConnectionById(id); }
+                            catch { return undefined; }
+                        },
+                    });
+
                     // 手动处理 upgrade，只拦截 /ws/terminal 与 /ws/rdp 路径
                     server.httpServer.on('upgrade', (req, socket, head) => {
                         const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -292,6 +316,8 @@ const config = defineConfig({
                             socket.destroy();
                             return;
                         }
+                        if (localDesktop.handleUpgrade(req, socket, head)) return;
+                        if (adbWs.handleUpgrade(req, socket, head)) return;
                         if (requestUrl.pathname === '/ws/terminal') {
                             wss.handleUpgrade(req, socket, head, (ws) => {
                                 wss.emit('connection', ws, req);

@@ -269,7 +269,7 @@ export class ConnectionService {
     conn.tags = Array.isArray(conn.tags)
       ? conn.tags.filter((tag: any) => typeof tag === 'string' && tag.trim()).map((tag: string) => tag.trim())
       : [];
-    if (typeof conn.type !== 'string' || !['ssh', 'rdp', 'local'].includes(conn.type)) conn.type = 'ssh';
+    if (typeof conn.type !== 'string' || !['ssh', 'rdp', 'local', 'local-desktop', 'adb'].includes(conn.type)) conn.type = 'ssh';
     return conn as ConnectionEntity;
   }
 

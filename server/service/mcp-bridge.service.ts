@@ -6,7 +6,8 @@ import { assessDangerousCommand } from '../utils/shell';
 import type { SSHService } from './ssh.service';
 import type { ConnectionService } from './connection.service';
 import type { AuditService } from './audit.service';
-import { normalizeRdpMethod, rdpTimeoutMs, supportedMethodsText } from '../rdp-tools';
+import { guiMethodAllowed, normalizeRdpMethod, rdpTimeoutMs, supportedMethodsText } from '../rdp-tools';
+import type { GuiSessionKind } from '../rdp-tools';
 import { BatchFailure } from './rdp-control.service';
 
 /**
@@ -103,7 +104,7 @@ export interface BoundSession {
   sessionName: string;
   connectionId: string;
   type: string;
-  /** terminal = SSH/本地 shell；rdp = 浏览器内的 IronRDP-WASM 桌面 */
+  /** terminal = SSH/本地 shell；rdp = 浏览器内的桌面 GUI（远程桌面或 Android 设备，由 type 区分） */
   kind: 'terminal' | 'rdp';
   connectionName?: string;
   host?: string;
@@ -114,7 +115,7 @@ export interface BoundSession {
 /** RDP 控制通道（与 AIService 使用的同一个实例） */
 interface IRdpControlForMcp {
   isAlive(sessionId: string): boolean;
-  getClient?(sessionId: string): { connectionId?: string; name?: string; host?: string; username?: string } | undefined;
+  getClient?(sessionId: string): { connectionId?: string; name?: string; host?: string; username?: string; kind?: string } | undefined;
   call<T = any>(sessionId: string, method: string, params?: Record<string, any>, timeoutMs?: number): Promise<T>;
 }
 
@@ -274,11 +275,13 @@ export class McpBridgeService {
     }
 
     const isRdp = !terminalSession;
+    // Android 设备与远程桌面共用 GUI 控制通道，以前端注册时声明的 kind 区分（adb-tab 注册 kind='adb'）。
+    const isAdb = isRdp && (rdpClient?.kind === 'adb' || detail.type === 'adb');
     const bound: BoundSession = {
       sessionId: id,
       sessionName: terminalSession?.name || rdpClient?.name || sourceConnectionId || id,
       connectionId: sourceConnectionId,
-      type: isRdp ? 'rdp' : detail.type || (terminalSession as any)?.type || 'ssh',
+      type: isAdb ? 'adb' : isRdp ? 'rdp' : detail.type || (terminalSession as any)?.type || 'ssh',
       kind: isRdp ? 'rdp' : 'terminal',
       connectionName: detail.connectionName || rdpClient?.name,
       host: detail.host || rdpClient?.host,
@@ -356,12 +359,21 @@ export class McpBridgeService {
   async rdp(method: string, params: Record<string, any> = {}, timeoutMs?: number): Promise<any> {
     const bound = this.requireBound();
     if (bound.kind !== 'rdp') {
-      throw new Error('当前绑定的是终端会话，RDP 工具需要先把远程桌面添加到 AI 对话 / A terminal is attached; attach an RDP desktop to use rdp_* tools');
+      throw new Error('当前绑定的是终端会话，GUI 工具需要先把远程桌面或 Android 手机添加到 AI 对话 / A terminal is attached; attach a desktop or Android device to use GUI tools');
     }
     if (!this.rdpControl) throw new Error('RDP control channel unavailable');
     const normalized = normalizeRdpMethod(method);
     if (!normalized) {
-      throw new Error(`Unknown RDP method: ${method}. Supported: ${supportedMethodsText()}`);
+      throw new Error(`Unknown GUI method: ${method}. Supported: ${supportedMethodsText()}`);
+    }
+    // 按会话类型校验：白名单由 rdp-tools 的工具定义派生，不在这里手写。
+    const kind: GuiSessionKind = bound.type === 'adb' ? 'adb' : 'rdp';
+    if (!guiMethodAllowed(kind, normalized)) {
+      throw new Error(
+        kind === 'adb'
+          ? `${normalized} 是桌面专属工具；Android 会话请使用 adb_* 工具 / desktop-only tool; use adb_* tools on Android`
+          : `${normalized} 只能用于 Android 会话 / only available for Android (ADB) sessions`
+      );
     }
 
     const startedAt = Date.now();

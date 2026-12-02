@@ -27,8 +27,13 @@ import type { RdpMethod } from './rdp-tools';
 const SERVER_NAME = 'aicmd';
 const SERVER_VERSION = '1.1.0';
 const DISCOVERY_FILE = 'mcp-session.json';
-/** 已支持的协议版本（后一项为最新） */
-const PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18'];
+/** 现代（逐请求 _meta 版本，无握手）协议版本 */
+const MODERN_VERSION = '2026-07-28';
+/** 旧版（initialize 握手）协议版本 */
+const LEGACY_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+/** 双时代 server 对外声明的全部版本 */
+const PROTOCOL_VERSIONS = [...LEGACY_VERSIONS, MODERN_VERSION];
+const PROTOCOL_META_KEY = 'io.modelcontextprotocol/protocolVersion';
 /** 非执行类请求的超时 */
 const REQUEST_TIMEOUT_MS = 15000;
 /** 执行类请求在命令最长等待之外再给后端的余量 */
@@ -49,7 +54,7 @@ const INSTRUCTIONS =
   'Start with session_info to learn which machine you are on; prefer session_read (no side effects) to inspect the screen. ' +
   'session_exec returns the command exit code and finishes correctly even when the command produces no output. ' +
   'If output is truncated, call session_output with the returned outputId/offset to read the rest instead of rerunning the command. ' +
-  'Explain destructive operations before running them. Keep each command line under ~4000 characters (terminal input line limit). ' +
+  'Before any destructive or hard-to-reverse operation (rm, overwrite/mv, format, chmod/chown, package removal, database writes, config edits), inspect with session_read first and explain the concrete impact to the user in your reply before calling session_exec. The blocked-command list is a safety net, not exhaustive. Keep each command line under ~4000 characters (terminal input line limit). ' +
   'If the attached session is a remote desktop, use rdp_screenshot to inspect the screen and rdp_click / rdp_key / rdp_clipboard to operate it; those tools perform real GUI actions. ' +
   'Use rdp_open_url for URLs, rdp_paste for long or non-ASCII text, rdp_batch for multi-step GUI flows, and rdp_wait_for instead of a fixed sleep before a screenshot. ' +
   'Prefer the long-lived MCP server tools over one-shot --call commands when both are available; --call is only a fallback. ' +
@@ -59,7 +64,7 @@ const INSTRUCTIONS =
 class ToolFailure extends Error {}
 
 class RpcError extends Error {
-  constructor(public code: number, message: string) {
+  constructor(public code: number, message: string, public data?: unknown) {
     super(message);
   }
 }
@@ -152,8 +157,8 @@ function post(pathname: string, body: unknown, timeoutMs: number): Promise<any> 
       }
       reject(
         new ToolFailure(
-          `无法连接 AICmd 服务（${baseUrl}）。请用户保持至少一个 AICmd 终端面板处于打开状态，然后重新添加到对话。\n` +
-            `Cannot reach the AICmd service at ${baseUrl}. Ask the user to keep an AICmd terminal panel open and attach it again.`
+          `无法连接 AICmd 服务（${baseUrl}）。请打开任一 AICmd 面板并重新「添加到 AI 对话」。\n` +
+            `Cannot reach the AICmd service at ${baseUrl}. Open an AICmd panel and attach the terminal again.`
         )
       );
     });
@@ -234,7 +239,7 @@ const TOOLS: ToolDef[] = [
       'in that case the marker never appears — use session_read to inspect, session_interrupt to stop it, or ask the user. ' +
       'If the result is marked as timed out, the command may still be running and further commands are rejected ' +
       'until you call session_interrupt. ' +
-      'High-risk destructive commands are blocked by AICmd. Keep each line under ~4000 characters.',
+      'High-risk destructive commands are blocked by AICmd, but the blocklist is not exhaustive: inspect with session_read and explain the concrete impact to the user before running rm / overwrite / format / chmod / package removal / database writes. Keep each line under ~4000 characters.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -397,10 +402,10 @@ async function dispatch(params: any): Promise<ToolResult> {
         await post('/api/mcp/unbind', {}, REQUEST_TIMEOUT_MS);
         return text('已解除绑定 / Terminal detached from this conversation.');
       default: {
-        if (name.startsWith('rdp_')) {
+        if (name.startsWith('rdp_') || name.startsWith('adb_')) {
           // 工具名 -> method 的归一化在这一层完成；后端与浏览器只接收不带前缀的 method。
           if (!isRdpToolName(name)) {
-            return text(`Unknown RDP tool: ${name}. Supported: ${supportedMethodsText()}`, true);
+            return text(`Unknown GUI tool: ${name}. Supported: ${supportedMethodsText()}`, true);
           }
           const method = normalizeRdpMethod(name)!;
           const result = await post(
@@ -445,12 +450,37 @@ function send(msg: unknown): void {
 
 function protocolVersion(requested: unknown): string {
   const value = typeof requested === 'string' ? requested : '';
-  // 客户端请求的版本受支持则原样回应，否则回落到本服务支持的最新版本
-  return PROTOCOL_VERSIONS.includes(value) ? value : PROTOCOL_VERSIONS[PROTOCOL_VERSIONS.length - 1];
+  // 旧版 initialize 协商：请求版本受支持则原样回应，否则回落到最新旧版
+  return LEGACY_VERSIONS.includes(value) ? value : LEGACY_VERSIONS[LEGACY_VERSIONS.length - 1];
 }
 
 async function handleRequest(msg: any): Promise<{ result: unknown } | { error: unknown }> {
+  // 2026-07-28 起版本写在每个请求的 _meta 里，没有 initialize 握手。
+  // 双时代 server：现代请求按请求版本校验；不支持则按规范返回 -32022 + supported 列表。
+  const requested = msg.params?._meta?.[PROTOCOL_META_KEY];
+  if (typeof requested === 'string' && !PROTOCOL_VERSIONS.includes(requested)) {
+    throw new RpcError(-32022, 'Unsupported protocol version', {
+      supported: PROTOCOL_VERSIONS,
+      requested,
+    });
+  }
+
   switch (msg.method) {
+    case 'server/discover':
+      return {
+        result: {
+          resultType: 'complete',
+          supportedVersions: PROTOCOL_VERSIONS,
+          // 只声明真正实现了的能力：本服务没有 resources / prompts 处理分支
+          capabilities: { tools: {} },
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': { name: SERVER_NAME, version: SERVER_VERSION },
+          },
+          instructions: INSTRUCTIONS,
+          ttlMs: 3600000,
+          cacheScope: 'public',
+        },
+      };
     case 'initialize':
       return {
         result: {
@@ -493,7 +523,15 @@ async function handleMessage(msg: any): Promise<unknown> {
     return { jsonrpc: '2.0', id: msg.id, ...reply };
   } catch (e: any) {
     const code = e instanceof RpcError ? e.code : -32603;
-    return { jsonrpc: '2.0', id: msg.id, error: { code, message: String(e?.message || e) } };
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: {
+        code,
+        message: String(e?.message || e),
+        ...(e instanceof RpcError && e.data !== undefined ? { data: e.data } : {}),
+      },
+    };
   }
 }
 

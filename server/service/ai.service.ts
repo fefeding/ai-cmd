@@ -107,7 +107,7 @@ interface IRdpControl {
   call<T = any>(sessionId: string, method: string, params?: Record<string, any>, timeoutMs?: number): Promise<T>;
   isAlive(sessionId: string): boolean;
   cancel(sessionId: string): void;
-  getClient?(sessionId: string): { connectionId?: string; host?: string; username?: string; name?: string } | undefined;
+  getClient?(sessionId: string): { connectionId?: string; host?: string; username?: string; name?: string; kind?: string } | undefined;
   setVisionLocator?(locator: RdpVisionLocator): void;
 }
 
@@ -761,13 +761,30 @@ export class AIService {
           parameters: tool.parameters,
         },
       }, async (args: Record<string, unknown>, sessionId: string) =>
-        this.rdpToolCall(sessionId, tool.method, args, rdpTimeoutMs(tool.method)));
+        this.rdpToolCall(sessionId, tool.method, args, rdpTimeoutMs(tool.method), tool.name));
     }
   }
 
-  private async rdpToolCall(sessionId: string, method: string, args: Record<string, unknown>, timeoutMs: number): Promise<string> {
+  private async rdpToolCall(
+    sessionId: string,
+    method: string,
+    args: Record<string, unknown>,
+    timeoutMs: number,
+    toolName?: string,
+  ): Promise<string> {
     if (!this.rdpControl || !this.rdpControl.isAlive(sessionId)) {
       return 'Error: remote desktop is not connected or has no AI control channel.';
+    }
+    // 工具定义是全局注册的（AgentEngine 的 ToolRegistry 不支持按会话裁剪），
+    // 但执行时按注册会话类型拦截，避免 SSH 会话误调 adb_* / Android 会话误调桌面专属工具。
+    const isAdbTool = String(toolName || '').startsWith('adb_');
+    const isAdbSession = this.rdpControl.getClient?.(sessionId)?.kind === 'adb';
+    const sharedMethods = new Set(['screenshot', 'click', 'type', 'key', 'scroll', 'wait', 'batch']);
+    if (isAdbTool && !isAdbSession) {
+      return 'Error: adb_* tools require an attached Android (ADB) session.';
+    }
+    if (!isAdbTool && isAdbSession && !sharedMethods.has(method)) {
+      return `Error: ${toolName || method} is a desktop-only tool; use adb_* tools on an Android session.`;
     }
     try {
       const result: any = await this.rdpControl.call(sessionId, method, args, timeoutMs);

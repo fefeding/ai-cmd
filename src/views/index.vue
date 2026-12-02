@@ -76,9 +76,25 @@
             class="terminal-pane"
             :class="{ active: tab.id === store.activeTabId }"
           >
+            <LocalDesktopTabComp
+              v-if="getConnection(tab.connectionId)?.type === 'local-desktop' && (tab.id === store.activeTabId || renderedTabs.has(tab.id))"
+              :ref="el => setLocalDesktopRef(tab.id, el)"
+              :tabId="tab.id"
+              :connection="getConnection(tab.connectionId)"
+              :active="tab.id === store.activeTabId"
+              @open-ai-settings="openAISettings"
+            />
             <RdpTabComp
-              v-if="getConnection(tab.connectionId)?.type === 'rdp' && (tab.id === store.activeTabId || renderedTabs.has(tab.id))"
+              v-else-if="getConnection(tab.connectionId)?.type === 'rdp' && (tab.id === store.activeTabId || renderedTabs.has(tab.id))"
               :ref="el => setRdpRef(tab.id, el)"
+              :tabId="tab.id"
+              :connection="getConnection(tab.connectionId)"
+              :active="tab.id === store.activeTabId"
+              @open-ai-settings="openAISettings"
+              @status-change="(s, sid) => handleStatusChange(tab.id, s, sid)"
+            />
+            <AdbTabComp
+              v-else-if="getConnection(tab.connectionId)?.type === 'adb' && (tab.id === store.activeTabId || renderedTabs.has(tab.id))"
               :tabId="tab.id"
               :connection="getConnection(tab.connectionId)"
               :active="tab.id === store.activeTabId"
@@ -93,6 +109,7 @@
               :active="tab.id === store.activeTabId"
               @status-change="(s, sid) => handleStatusChange(tab.id, s, sid)"
               @open-ai-settings="openAISettings"
+              @open-local-desktop="store.openLocalDesktop()"
             />
           </div>
         </template>
@@ -177,6 +194,8 @@ import * as terminalService from '@/service/terminal';
 import TerminalSidebar from '@/components/terminal-sidebar.vue';
 import TerminalTabComp from '@/components/terminal-tab.vue';
 import RdpTabComp from '@/components/rdp-tab.vue';
+import LocalDesktopTabComp from '@/components/local-desktop-tab.vue';
+import AdbTabComp from '@/components/adb-tab.vue';
 import ConnectionEditor from '@/components/connection-editor/index.vue';
 import AISettings from '@/components/ai-settings/index.vue';
 import BatchPanel from '@/components/batch-panel/index.vue';
@@ -226,6 +245,12 @@ function setTermRef(tabId: string, el: any) {
   }
 }
 
+// 本机桌面组件同样要登记，否则切 tab 会被销毁并丢弃正在进行的录像
+function setLocalDesktopRef(tabId: string, el: any) {
+  if (el) renderedTabs.add(tabId);
+  else renderedTabs.delete(tabId);
+}
+
 // RDP 组件不放入 termRefs（类型不同），但同样要登记到 renderedTabs：
 // 否则切换 tab 时 v-if 变 false 会销毁组件 → shutdown RDP 会话 → 切回时重连闪一下。
 function setRdpRef(tabId: string, el: any) {
@@ -237,6 +262,9 @@ function setRdpRef(tabId: string, el: any) {
 function getConnection(connectionId: string): ConnectionEntity {
   if (connectionId === '__local__') {
     return store.getLocalShellConnection();
+  }
+  if (connectionId === '__local_desktop__') {
+    return store.getLocalDesktopConnection();
   }
   return store.connections.find(c => c.id === connectionId) || { name: '', host: '', username: '' };
 }

@@ -208,6 +208,27 @@ app.get('/api/file/download', async (req, res) => {
   }
 });
 
+// 本机桌面能力探测：仅在显式开启且 loopback 访问时返回，避免远程部署时暴露宿主机画面
+app.get('/api/local-desktop/capabilities', async (req, res) => {
+  const enabled = process.env.AICMD_LOCAL_DESKTOP === '1';
+  if (!enabled) {
+    res.status(200).json({ ret: 0, data: { enabled: false, reason: '未开启本机桌面（需设置 AICMD_LOCAL_DESKTOP=1）' } });
+    return;
+  }
+  try {
+    const { isLoopbackAddress } = require('./dist/server/utils/local-desktop-ws.js');
+    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ ret: 403, msg: '本机桌面仅允许本机访问' });
+      return;
+    }
+    const { localDesktopService } = require('./dist/server/service/local-desktop.service.js');
+    const capabilities = await localDesktopService.capabilities();
+    res.status(200).json({ ret: 0, data: { enabled: true, ...capabilities } });
+  } catch (err) {
+    res.status(500).json({ ret: 500, msg: err.message || String(err) });
+  }
+});
+
 // 处理 API 请求
 app.use('/api/', async (req, res, next) => {
   if (req.method === 'POST') {
@@ -250,10 +271,33 @@ console.log(`[WS] WebSocket server created on path /ws/terminal (maxPayload: ${w
 const rdpWss = new WebSocket.Server({ noServer: true, maxPayload: wsMaxPayload });
 console.log(`[WS] WebSocket server created on path /ws/rdp (maxPayload: ${wsMaxPayload} bytes)`);
 
+// 本机桌面：仅在显式开启时注册，路径与 RDP/终端共用统一 upgrade 分流。
+// 加载失败不能影响 SSH/RDP，降级为 no-op。
+let localDesktop = { handleUpgrade: () => false };
+try {
+  localDesktop = require('./dist/server/utils/local-desktop-ws.js').createLocalDesktopWs({
+    enabled: process.env.AICMD_LOCAL_DESKTOP === '1',
+  });
+} catch (err) {
+  console.warn('[LocalDesktop] disabled, failed to load module:', err.message || String(err));
+}
+
+// Android 设备（adb）：与本机桌面共用帧契约，始终可用（无 adb 时连接会报明确错误）
+const adbWs = require('./dist/server/utils/adb-ws.js').createAdbWs({
+  enabled: true,
+  resolveConnection: async (id) => {
+    try {
+      return await require('./dist/server/index.js').connectionService.getConnectionById(id);
+    } catch { return undefined; }
+  },
+});
+
 server.on('upgrade', (req, socket, head) => {
   let pathname;
   try { pathname = new URL(req.url, `http://${req.headers.host || 'localhost'}`).pathname; }
   catch { socket.destroy(); return; }
+  if (localDesktop.handleUpgrade(req, socket, head)) return;
+  if (adbWs.handleUpgrade(req, socket, head)) return;
   if (pathname === '/ws/rdp') {
     rdpWss.handleUpgrade(req, socket, head, (ws) => rdpWss.emit('connection', ws, req));
   } else if (pathname === '/ws/terminal') {

@@ -8,6 +8,7 @@
 import { ref, onMounted } from 'vue';
 import ConnectionEditor from '@/components/connection-editor/index.vue';
 import { ConnectionService } from '@/service/connection';
+import { getVscodeParentOrigin } from '@/utils/vscode-theme';
 
 const props = defineProps<{ id?: string }>();
 
@@ -42,14 +43,14 @@ onMounted(async () => {
 // 保存成功后通知扩展刷新树并关闭编辑面板
 function onSaved() {
   if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ type: 'aicmd-edit-saved' }, '*');
+    window.parent.postMessage({ type: 'aicmd-edit-saved' }, getVscodeParentOrigin());
   }
 }
 
 // 取消 / 关闭：通知扩展关闭编辑面板（树无需刷新）
 function onClose() {
   if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ type: 'aicmd-edit-close' }, '*');
+    window.parent.postMessage({ type: 'aicmd-edit-close' }, getVscodeParentOrigin());
   }
 }
 </script>

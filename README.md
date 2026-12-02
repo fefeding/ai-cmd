@@ -2,21 +2,23 @@
 
 **[中文文档](./README.zh.md)**
 
-An AI-powered remote machine control platform. Connect to any server over SSH or any Windows desktop over RDP — then let an autonomous AI agent operate them for you. The agent runs commands in the terminal, and on a graphical desktop it sees the screen, reads text, clicks, types, opens URLs and moves files — all through natural language conversation.
+An AI-powered remote machine control platform. Connect to any server over SSH, any Windows desktop over RDP, or an Android phone over ADB — then let an autonomous AI agent operate them for you. The agent runs commands in the terminal, sees and drives graphical desktops, and taps/swipes on phones — all through natural language conversation.
 
-**Two kinds of machine control, one agent:** shell control (SSH / local terminal) for commands, logs and scripts, and GUI control (Windows RDP) where the agent watches the screen and drives the mouse and keyboard like a person sitting in front of the machine. Both are available in the built-in chat and can be bound to your editor's AI chat.
+**Three kinds of machine control, one agent:** shell control (SSH / local terminal) for commands, logs and scripts; GUI control (Windows RDP) where the agent watches the screen and drives the mouse and keyboard; and Android control (ADB) where it taps, swipes, types and runs `adb shell`. All are available in the built-in chat and can be bound to your editor's AI chat.
 
 ## Features
 
 ### AI Agent — Machine Control, Not Just Chat
-The agent doesn't only answer questions — it **operates the connected machine**. In a shell it runs commands and scripts; on a Windows desktop it watches the screen and drives the mouse and keyboard. Both use the same OpenAI-compatible tool-calling loop and are available in the built-in chat and in an editor chat bound with **Add to AI Chat**.
+The agent doesn't only answer questions — it **operates the connected machine**. In a shell it runs commands and scripts; on a Windows desktop it watches the screen and drives the mouse and keyboard; on an Android phone it taps, swipes, types and runs shell commands. All use the same OpenAI-compatible tool-calling loop and are available in the built-in chat and in an editor chat bound with **Add to AI Chat**.
 
 - **Autonomous Operation**: AI agent directly executes commands in the terminal via tool calling (OpenAI function calling protocol). It observes output, makes decisions, and iterates until the task is done.
 - **System Awareness**: Automatically detects OS, CPU, memory, disk, installed services, and available languages on first connection. The AI always knows what system it's working with.
 - **Language Adaptation**: AI automatically responds in the same language as the user's message. Falls back to the UI locale when the message language is ambiguous.
 - **Script Generation**: For complex multi-step tasks, the agent generates and executes scripts (Bash/Python/PowerShell) instead of running commands one by one.
 - **Cross-Platform Intelligence**: Adapts commands based on target OS — uses `systemctl` on Linux, `launchctl` on macOS, `Get-Service` on Windows.
-- **RDP GUI Control — the agent drives the desktop**: the same 12 `rdp_*` tools are available in the in-panel chat and in an editor chat bound with **Add to AI Chat** — screenshot/region crop, click/type/key, clipboard/paste, URL open, upload, batch and stability wait. The agent *sees* the desktop (screenshots reach the model as images, not base64 text), *reads* it with local OCR or clipboard text, and *acts* on it — navigating Windows, filling forms, running GUI-only tools that have no CLI.
+- **RDP GUI Control — the agent drives the desktop**: the same 16 `rdp_*` tools are available in the in-panel chat and in an editor chat bound with **Add to AI Chat** — screenshot/region crop, click/type/key, clipboard/paste, URL open, upload, batch and stability wait. The agent *sees* the desktop (screenshots reach the model as images, not base64 text), *reads* it with local OCR or clipboard text, and *acts* on it — navigating Windows, filling forms, running GUI-only tools that have no CLI.
+- **Android phone control**: the `adb_*` tool set (`adb_screenshot` / `adb_tap` / `adb_swipe` / `adb_input` / `adb_key` / `adb_shell` / `adb_wait`) lets the agent look at the phone screen and tap, swipe, type and inspect packages/logs via `adb shell`. No root and no on-device app required — just USB debugging.
+- **Local desktop control**: after opening a Local Shell, the toolbar can open a view of the machine running AICmd. The agent can inspect and drive that desktop with the same GUI tools used for RDP; it is not a saved connection.
 
 ### Skills System
 - **Built-in Skills**: Pre-configured operational playbooks for common tasks:
@@ -57,7 +59,7 @@ The agent doesn't only answer questions — it **operates the connected machine*
 
 ### Terminal
 - **SSH Remote Terminal**: Full SSH client based on xterm.js + ssh2 with 256-color support.
-- **Local Shell**: Native local shell via node-pty (Bash/Zsh on macOS/Linux, PowerShell on Windows).
+- **Local Shell**: Native local shell via node-pty (Bash/Zsh on macOS/Linux, PowerShell on Windows). When the backend supports it, the toolbar also shows **Open Local Desktop**.
 - **File Transfer**: rz/sz (ZMODEM) file upload and download with automatic binary handling.
 - **Multi-Session**: Tab-based multi-session management with persistent state across restarts.
 - **Auto-Reconnect**: One-click reconnection for dropped SSH sessions.
@@ -65,7 +67,7 @@ The agent doesn't only answer questions — it **operates the connected machine*
 - **Adaptive Layout**: Terminal automatically resizes when the AI chat panel is toggled, maintaining proper column count.
 
 ### General
-- **Connection Management**: Visual SSH / RDP connection configuration (CRUD) with key-based, password, and auto auth. The editor shows only required fields by default; group / tags, platform, startup scripts, port forwards, keepalive, terminal appearance and proxy settings live in collapsible sections and auto-expand when already configured.
+- **Connection Management**: Visual SSH / RDP connection configuration (CRUD) with key-based, password, and auto auth. The editor shows only required fields by default; group / tags, platform, startup scripts, port forwards, keepalive, terminal appearance and proxy settings live in collapsible sections and auto-expand when already configured. Local Desktop is intentionally **not** a saved connection type.
 - **Connection Grouping & Search**: The sidebar tree collapses connections by **group** or **tag**; search covers name, host, username, group and tags. Set group / tags in the connection editor.
 - **Connection Backup & Sharing**: Export connections to JSON (secrets omitted by default for team sharing; include passwords / keys explicitly for personal backups). Import overwrites same-name connections and reports added / updated / skipped counts.
 - **Connection Proxy**: Per-connection direct / system / custom proxy (HTTP, HTTPS, SOCKS4, SOCKS5) for SSH and RDP, including automatic OS proxy detection and bypass rules. See [Proxy Guide](./docs/proxy.md).
@@ -86,6 +88,7 @@ The agent doesn't only answer questions — it **operates the connected machine*
 | Backend | Node.js + Express + WebSocket (ws) |
 | SSH/PTY | ssh2 + node-pty |
 | RDP | IronRDP-WASM + RDCleanPath byte tunnel |
+| Local desktop | nut-js native screen capture and system input |
 | AI | OpenAI-compatible API (supports any compatible endpoint) |
 | Build | Vite + TypeScript + electron-builder |
 
@@ -128,6 +131,18 @@ Then open http://localhost:9802 in your browser.
 2. Enter your API Key and base URL (supports OpenAI, DeepSeek, Qwen, or any compatible API).
 3. Choose a model (default: `gpt-4o-mini`).
 4. Save and start chatting.
+
+### Local Desktop
+
+Local Desktop controls the machine running AICmd itself; it is not a saved connection and has no host / port / credentials to configure.
+
+1. Open a **Local Shell** and wait for it to connect. If the backend supports local desktop, the terminal toolbar shows **Open Local Desktop**.
+2. The desktop opens in **view-only** mode by default. Click **Control local desktop** to take over the mouse and keyboard; click the exit button or press `Esc` to release them.
+3. In the Electron app, entering control mode minimizes the AICmd window so screen capture does not record its own preview. `Esc` restores the window.
+4. On macOS, grant **Screen Recording** and **Accessibility** to the app running the backend (Node.js / VS Code / CodeBuddy / Terminal), then restart it. Do not start the service with `sudo`.
+5. Production servers must set `AICMD_LOCAL_DESKTOP=1` to enable this feature; Vite dev mode enables it by default (`AICMD_LOCAL_DESKTOP=0` disables it).
+
+A failed local desktop session never auto-retries — use **Check permissions / Open Settings** if needed, then click **Reconnect** manually.
 
 ### Development
 
@@ -428,6 +443,18 @@ The file transfer panel at the bottom shows each file's name and status (`waitin
 > - On macOS, `Cmd + V` is mapped to the remote Windows `Ctrl + V`, so Mac copy/paste shortcuts work as expected.
 > - In the VSCode extension, "copy locally + paste" works directly — the WebView uses a hidden editable target to capture the native paste event (with `clipboardData.files`) inside the cross-origin iframe. If a host still blocks file clipboard access, the toolbar upload button remains as a fallback.
 > - Works in all three modes: browser + local server, VSCode extension, and the Electron desktop app. CredSSP is enabled by default.
+
+### Android Phone Connection (ADB)
+
+Create a connection with type **Android Phone (ADB)**. Prerequisites:
+
+1. Install **Android SDK platform-tools** locally (`adb` on `PATH`), or set the adb executable path in the connection's advanced options / `AICMD_ADB_PATH`.
+2. Enable **Developer options → USB debugging** on the phone, connect via USB and authorize this computer. Wi-Fi works too after `adb connect <ip>:5555`.
+3. The device serial field may be left empty — the first online device is used automatically.
+
+The tab shows a live phone screen (8fps by default, adjustable 1-15). Mouse clicks and drags become taps and swipes; the toolbar has back/home/menu keys and a text field (`Enter` sends ASCII text to the focused field). Both the in-panel AI chat and **Add to AI Chat** expose the `adb_*` tools.
+
+> Limitations: frames are polled with `adb exec-out screencap -p` rather than an H.264 stream, so the frame rate depends on capture speed. `adb input text` only supports ASCII — for non-ASCII text, set the clipboard via `adb shell` and paste. iOS cannot offer an equivalent generic remote control due to platform restrictions.
 
 ## License
 

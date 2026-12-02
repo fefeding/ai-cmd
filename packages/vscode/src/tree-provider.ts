@@ -118,7 +118,8 @@ export class AICmdTreeProvider
     }
 
     try {
-      const conns = this.connsCache as AicmdConnection[];
+      // 本机桌面不是连接，只从本地 Shell 工具栏打开，历史保存项不在树里重复展示
+      const conns = (this.connsCache as AicmdConnection[]).filter(c => c.type !== 'local-desktop');
       const items: vscode.TreeItem[] = [openAll];
 
       if (conns.length > 0) {
@@ -227,7 +228,9 @@ export class AICmdTreeProvider
     localShell: string
   ): vscode.TreeItem {
     const isLocal = c.type === 'local';
+    const isLocalDesktop = c.type === 'local-desktop';
     const isRdp = c.type === 'rdp';
+    const isAdb = c.type === 'adb';
     const name = c.name || (isLocal ? localShell : c.host) || c.id;
     // 节点平铺；用不换行空格轻微缩进连接文字，与分组标题形成层次（不再加箭头图标）。
     const item = new vscode.TreeItem(
@@ -239,13 +242,13 @@ export class AICmdTreeProvider
     item.id = String(c.id);
     item.contextValue = 'connection';
     item.iconPath = this.treeIcon(
-      isLocal ? 'terminal' : isRdp ? 'display' : 'hdd-network',
+      isLocal ? 'terminal' : isRdp || isLocalDesktop || isAdb ? 'display' : 'hdd-network',
       true
     );
     // 与 Web 端连接列表一致：副标题显示 username@host:port，标签以 #tag 追加
-    const remoteDetail = `${[c.username, c.host].filter(Boolean).join('@')}${
-      c.port ? `:${c.port}` : ''
-    }`;
+    const remoteDetail = isAdb
+      ? (c as any).options?.adb?.device || 'Android'
+      : `${[c.username, c.host].filter(Boolean).join('@')}${c.port ? `:${c.port}` : ''}`;
     const tags = (c.tags || []).map((tag) => `#${tag}`).join(' ');
     item.description = [isLocal ? localShell : remoteDetail, tags]
       .filter(Boolean)

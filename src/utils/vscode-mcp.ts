@@ -12,7 +12,7 @@
  * CodeBuddy / Trae / Cursor / Windsurf 等按各自 chat 命令探测。非 VSCode 环境
  * （桌面 Electron / 浏览器）为空操作。这里不调用后端 MCP，也不维护绑定状态。
  */
-import { isVscodeThemeHost } from './vscode-theme';
+import { getVscodeParentOrigin, isVscodeThemeHost } from './vscode-theme';
 
 export type ChatAdapter = 'codebuddy' | 'trae' | 'workbench-chat' | 'clipboard-focus';
 
@@ -47,7 +47,7 @@ let pollTimer: number | undefined;
 
 function post(msg: object): void {
   try {
-    window.parent?.postMessage(msg, '*');
+    window.parent?.postMessage(msg, getVscodeParentOrigin());
   } catch {
     /* ignore */
   }

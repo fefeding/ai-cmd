@@ -23,11 +23,16 @@ export type RdpMethod =
   | 'wait_for'
   | 'find_text'
   | 'click_text'
-  | 'ocr_find';
+  | 'ocr_find'
+  // Android (adb) 原子方法：与 GUI 控制通道共用同一转发协议
+  | 'tap'
+  | 'swipe'
+  | 'input'
+  | 'shell';
 
 export interface RdpToolDefinition {
-  /** 暴露给 AI 的工具名，带 rdp_ 前缀 */
-  name: `rdp_${RdpMethod}`;
+  /** 暴露给 AI 的工具名：桌面工具为 rdp_*，Android 工具为 adb_* */
+  name: string;
   /** 下发到后端 / 浏览器端的真正 method，不带前缀 */
   method: RdpMethod;
   description: string;
@@ -378,11 +383,111 @@ export const RDP_TOOLS: RdpToolDefinition[] = [
     annotations: readonly,
     timeoutMs: 45000,
   },
+
+  // ===== Android 设备工具：复用同一条 GUI 控制通道，方法在 adb-tab.vue 执行 =====
+  {
+    name: 'adb_screenshot',
+    method: 'screenshot',
+    description: 'Capture the Android phone screen. Returns width/height and the image itself as image content. Use this to inspect the screen before tapping.',
+    parameters: {
+      type: 'object',
+      properties: { quality: { type: 'number', minimum: 0.1, maximum: 1, description: 'JPEG quality, default 0.7.' } },
+      additionalProperties: false,
+    },
+    annotations: readonly,
+    timeoutMs: 15000,
+  },
+  {
+    name: 'adb_tap',
+    method: 'tap',
+    description: 'Tap the Android screen at coordinates from adb_screenshot (screen pixels).',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'integer', minimum: 0 },
+        y: { type: 'integer', minimum: 0 },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'adb_swipe',
+    method: 'swipe',
+    description: 'Swipe on the Android screen from one point to another, e.g. to scroll a list.',
+    parameters: {
+      type: 'object',
+      properties: {
+        fromX: { type: 'integer', minimum: 0 },
+        fromY: { type: 'integer', minimum: 0 },
+        toX: { type: 'integer', minimum: 0 },
+        toY: { type: 'integer', minimum: 0 },
+        duration: { type: 'integer', minimum: 50, maximum: 10000, description: 'Swipe duration in ms, default 300.' },
+      },
+      required: ['fromX', 'fromY', 'toX', 'toY'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'adb_input',
+    method: 'input',
+    description: 'Type text into the focused Android field using adb input text. ASCII only; non-ASCII text should be entered through the clipboard or an IME.',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'adb_key',
+    method: 'key',
+    description: 'Press an Android keyevent, e.g. HOME, BACK, MENU, ENTER, POWER, VOLUME_UP.',
+    parameters: {
+      type: 'object',
+      properties: { key: { type: 'string', description: 'Android keyevent name.' } },
+      required: ['key'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+  },
+  {
+    name: 'adb_shell',
+    method: 'shell',
+    description: 'Run a shell command on the Android device via adb shell. Use for inspecting packages, files, settings, logs, and launching apps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Command passed to adb shell, e.g. "pm list packages" or "am start -n pkg/.Activity".' },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 60000, description: 'Default 15000.' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+    annotations: guiAction,
+    timeoutMs: 20000,
+  },
+  {
+    name: 'adb_wait',
+    method: 'wait',
+    description: 'Wait for a fixed duration before the next Android action.',
+    parameters: {
+      type: 'object',
+      properties: { ms: { type: 'integer', minimum: 100, maximum: 10000, description: 'Default 1000.' } },
+      additionalProperties: false,
+    },
+    annotations: readonly,
+    timeoutMs: 12000,
+  },
 ];
 
 /** 会在浏览器端执行的原子方法（RdpControlService 直接转发） */
 export const RDP_PRIMITIVE_METHODS: RdpMethod[] = [
   'screenshot', 'click', 'type', 'key', 'scroll', 'clipboard', 'read_clipboard', 'upload', 'wait', 'ocr_find',
+  'tap', 'swipe', 'input', 'shell',
 ];
 
 export const RDP_METHODS: RdpMethod[] = RDP_TOOLS.map((tool) => tool.method);
@@ -391,16 +496,38 @@ export const RDP_METHODS: RdpMethod[] = RDP_TOOLS.map((tool) => tool.method);
 const INTERNAL_METHODS: RdpMethod[] = ['ocr_find'];
 const ALL_METHODS: RdpMethod[] = [...RDP_METHODS, ...INTERNAL_METHODS];
 
-/** 接受 `rdp_screenshot` 和 `screenshot` 两种写法，其它一律拒绝。 */
+/** 会话类型：rdp = 远程桌面 GUI；adb = Android 设备（与 RDP 共用控制通道，但可用工具不同）。 */
+export type GuiSessionKind = 'rdp' | 'adb';
+
+/** Android 会话可用的 method（由 adb_* 工具定义派生，不手写）。 */
+export const ADB_METHODS: ReadonlySet<string> = new Set(
+  RDP_TOOLS.filter((tool) => tool.name.startsWith('adb_')).map((tool) => tool.method)
+);
+/** 桌面会话可用的 method（由 rdp_* 工具定义派生，不手写）。 */
+export const DESKTOP_METHODS: ReadonlySet<string> = new Set(
+  RDP_TOOLS.filter((tool) => tool.name.startsWith('rdp_')).map((tool) => tool.method)
+);
+
+/**
+ * 校验 method 是否允许用于指定类型的 GUI 会话。
+ * 注意按 method（而非工具名）校验：adb_tap 与 rdp_click 都归一化为不同 method，
+ * 所以「桌面会话调用 adb_*」与「Android 会话调用桌面专属工具」都会在这里被拒绝。
+ * 无前缀写法（rdp_batch 子步骤、内置 Agent）按会话类型各自放行。
+ */
+export function guiMethodAllowed(kind: GuiSessionKind, method: string): boolean {
+  return kind === 'adb' ? ADB_METHODS.has(method) : DESKTOP_METHODS.has(method);
+}
+
+/** 接受 `rdp_screenshot` / `adb_screenshot` 和无前缀写法，其它一律拒绝。 */
 export function normalizeRdpMethod(input: unknown): RdpMethod | undefined {
   if (typeof input !== 'string') return undefined;
   let value = input.trim();
-  if (value.startsWith('rdp_')) value = value.slice(4);
+  if (value.startsWith('rdp_') || value.startsWith('adb_')) value = value.slice(4);
   return (ALL_METHODS as string[]).includes(value) ? (value as RdpMethod) : undefined;
 }
 
 export function isRdpToolName(input: unknown): boolean {
-  return typeof input === 'string' && input.startsWith('rdp_') && !!normalizeRdpMethod(input);
+  return typeof input === 'string' && /^(rdp|adb)_/.test(input) && !!normalizeRdpMethod(input);
 }
 
 export function rdpMethodAllowed(method: RdpMethod): boolean {

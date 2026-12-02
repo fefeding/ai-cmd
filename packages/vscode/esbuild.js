@@ -16,7 +16,7 @@ async function build() {
     entryPoints: [path.join(__dirname, 'src', 'extension.ts')],
     outfile: path.join(__dirname, 'dist', 'extension.js'),
     bundle: true,
-    external: ['vscode'],
+    external: ['vscode', '@nut-tree-fork/nut-js', '@nut-tree-fork/*'],
     format: 'cjs',
     platform: 'node',
     target: 'node16',

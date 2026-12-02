@@ -6,7 +6,7 @@
  * 开发模式：连接 Vite 开发服务器（API 走 HTTP，终端走 WebSocket）
  */
 
-const { app, BrowserWindow, shell, ipcMain, protocol, net, Menu } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, protocol, net, Menu, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -19,6 +19,8 @@ const { initAutoUpdater } = require('./updater');
 // 127.0.0.1 随机端口的 HTTP+WS server，把 RDCleanPath 字节转发到 Windows:3389。
 let rdpProxyServer = null;
 let rdpProxyUrl = '';
+let desktopProxyUrl = '';
+let adbProxyUrl = '';
 // 与 server.js / vite.config.ts 不同，这里的代理是主进程私有的随机端口，
 // 不走统一鉴权；用一次性 token 保证只有拿到 IPC 地址的渲染进程能连接。
 let rdpProxyToken = '';
@@ -39,7 +41,38 @@ function setupRdpProxyServer() {
       const server = http.createServer((_req, res) => {
         res.writeHead(404); res.end();
       });
-      const wss = new WebSocket.Server({ server, path: '/ws/rdp', maxPayload: 140 * 1024 * 1024 });
+      // 两个 WSS 必须都用 noServer + 统一 upgrade（ws 库多个带 path 的 WSS 会冲突）
+      const wss = new WebSocket.Server({ noServer: true, maxPayload: 140 * 1024 * 1024 });
+      // 本机桌面模块独立降级：它的加载失败不能影响 RDP / ADB 代理
+      let localDesktop = { handleUpgrade: () => false };
+      try {
+        localDesktop = require('../dist/server/utils/local-desktop-ws.js').createLocalDesktopWs({
+          enabled: true,
+          customToken: rdpProxyToken,
+        });
+      } catch (err) {
+        console.warn(`[Electron] local desktop disabled: ${err.message}`);
+      }
+      const adbWs = require('../dist/server/utils/adb-ws.js').createAdbWs({
+        enabled: true,
+        resolveConnection: async (id) => {
+          try { return await services.connectionService.getConnectionById(id); }
+          catch { return undefined; }
+        },
+      });
+      server.on('upgrade', (req, socket, head) => {
+        let pathname = '';
+        try { pathname = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`).pathname; }
+        catch { socket.destroy(); return; }
+        if (localDesktop.handleUpgrade(req, socket, head)) return;
+        if (adbWs.handleUpgrade(req, socket, head)) return;
+        if (pathname === '/ws/rdp') {
+          wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+          return;
+        }
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+      });
       wss.on('connection', (ws, req) => {
         let requestUrl;
         try { requestUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`); }
@@ -57,6 +90,8 @@ function setupRdpProxyServer() {
         const address = server.address();
         const port = typeof address === 'object' && address ? address.port : 0;
         rdpProxyUrl = `ws://127.0.0.1:${port}/ws/rdp?token=${rdpProxyToken}`;
+        desktopProxyUrl = `ws://127.0.0.1:${port}/ws/local-desktop?token=${rdpProxyToken}`;
+        adbProxyUrl = `ws://127.0.0.1:${port}/ws/android`;
         console.log(`[Electron] RDP proxy listening at ${rdpProxyUrl}`);
         resolve(rdpProxyUrl);
       });
@@ -76,6 +111,59 @@ function setupRdpProxyIPC() {
     if (!base) return '';
     // base 已带 token，后续参数必须用 & 拼接
     return connectionId ? `${base}&connectionId=${encodeURIComponent(connectionId)}` : base;
+  });
+  ipcMain.handle('desktop:proxyUrl', async () => {
+    if (rdpProxyReady) await rdpProxyReady;
+    return desktopProxyUrl;
+  });
+  ipcMain.handle('adb:proxyUrl', async (_event, connectionId) => {
+    if (rdpProxyReady) await rdpProxyReady;
+    return connectionId ? `${adbProxyUrl}?connectionId=${encodeURIComponent(connectionId)}` : adbProxyUrl;
+  });
+}
+
+// ========== 本机桌面控制模式 ==========
+// 进入控制时最小化自身窗口，避免 screen.grab() 把预览窗口一起拍进去形成递归镜像；
+// 全局 Escape 负责在窗口最小化时恢复窗口，并通知渲染进程退出控制态。
+let desktopControlWindow = null;
+let desktopControlEscRegistered = false;
+
+function exitDesktopControl(notifyRenderer = true) {
+  if (desktopControlEscRegistered) {
+    try { globalShortcut.unregister('Escape'); } catch (e) { /* ignore */ }
+    desktopControlEscRegistered = false;
+  }
+  const win = desktopControlWindow;
+  desktopControlWindow = null;
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.restore();
+    win.focus();
+  } catch (e) { /* ignore */ }
+  if (notifyRenderer && !win.webContents.isDestroyed()) {
+    try { win.webContents.send('desktop:control-exit'); } catch (e) { /* ignore */ }
+  }
+}
+
+function setupDesktopControlIPC() {
+  ipcMain.handle('desktop:control-begin', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    desktopControlWindow = win;
+    if (!desktopControlEscRegistered) {
+      try {
+        globalShortcut.register('Escape', () => exitDesktopControl());
+        desktopControlEscRegistered = globalShortcut.isRegistered('Escape');
+      } catch (e) {
+        desktopControlEscRegistered = false;
+      }
+    }
+    win.minimize();
+    return true;
+  });
+  ipcMain.handle('desktop:control-end', async (_event, notifyRenderer = true) => {
+    exitDesktopControl(notifyRenderer !== false);
+    return true;
   });
 }
 
@@ -704,6 +792,7 @@ app.whenReady().then(() => {
   setupTerminalIPC();
   setupClipboardIPC();
   setupRdpProxyIPC();
+  setupDesktopControlIPC();
   setupMenu();
 
   // 初始化服务（仅生产模式加载模块，开发模式由 Vite 提供）
@@ -739,6 +828,13 @@ app.whenReady().then(() => {
       createWindow(target);
     }
   });
+});
+
+app.on('will-quit', () => {
+  if (desktopControlEscRegistered) {
+    try { globalShortcut.unregister('Escape'); } catch (e) { /* ignore */ }
+    desktopControlEscRegistered = false;
+  }
 });
 
 app.on('window-all-closed', () => {

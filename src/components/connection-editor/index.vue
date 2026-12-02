@@ -23,11 +23,26 @@
           <label class="btn btn-outline-primary" for="type-ssh"><i class="bi bi-terminal me-1"></i>{{ t('connection.typeSsh') }}</label>
           <input type="radio" class="btn-check" name="connType" id="type-rdp" value="rdp" v-model="form.type">
           <label class="btn btn-outline-primary" for="type-rdp"><i class="bi bi-display me-1"></i>{{ t('connection.typeRdp') }}</label>
+          <input type="radio" class="btn-check" name="connType" id="type-adb" value="adb" v-model="form.type">
+          <label class="btn btn-outline-primary" for="type-adb"><i class="bi bi-phone me-1"></i>{{ t('connection.typeAdb') }}</label>
+        </div>
+      </div>
+
+      <!-- Android 设备（adb）：设备序列号由本机 adb 解析，无需主机/端口/账号 -->
+      <div v-if="form.type === 'adb'">
+        <div class="mb-3">
+          <label class="form-label fw-bold"><i class="bi bi-phone me-1"></i>{{ t('connection.adbDevice') }}</label>
+          <input type="text" class="form-control" v-model="adbOptions.device" :placeholder="t('connection.adbDevicePlaceholder')">
+          <small class="form-text text-muted d-block"><i class="bi bi-info-circle me-1"></i>{{ t('connection.adbHint') }}</small>
+        </div>
+        <div class="mb-3">
+          <label class="form-label"><i class="bi bi-speedometer2 me-1"></i>{{ t('connection.adbFps') }}</label>
+          <input type="number" class="form-control form-control-sm" v-model.number="adbOptions.fps" min="1" max="15">
         </div>
       </div>
 
       <!-- SSH / RDP 连接配置 -->
-        <div class="row mb-3">
+        <div class="row mb-3" v-if="form.type !== 'adb'">
           <div class="col-8">
             <label class="form-label fw-bold"><i class="bi bi-server me-1"></i>{{ t('connection.host') }} <span class="text-danger">*</span></label>
             <input type="text" class="form-control" v-model="form.host" :placeholder="t('connection.hostPlaceholder')" :required="form.type !== 'local'">
@@ -38,7 +53,7 @@
           </div>
         </div>
 
-        <div class="mb-3">
+        <div class="mb-3" v-if="form.type !== 'adb'">
           <label class="form-label fw-bold"><i class="bi bi-person me-1"></i>{{ t('connection.username') }} <span class="text-danger">*</span></label>
           <input type="text" class="form-control" v-model="form.username" :placeholder="t('connection.usernamePlaceholder')" :required="form.type !== 'local'">
         </div>
@@ -56,14 +71,14 @@
           </div>
         </div>
 
-        <!-- 密码认证（SSH password 模式 或 RDP 固定） -->
-        <div v-if="isRdp || form.authType === 'password'" class="mb-3">
+        <!-- 密码认证（仅 SSH password 模式 / RDP 固定） -->
+        <div v-if="isRdp || (form.type === 'ssh' && form.authType === 'password')" class="mb-3">
           <label class="form-label fw-bold">{{ t('connection.passwordLabel') }}</label>
           <input type="password" class="form-control" v-model="form.password" :placeholder="t('connection.passwordPlaceholder')">
         </div>
 
-        <!-- 私钥认证 -->
-        <div v-if="form.authType === 'privateKey'" class="mb-3">
+        <!-- 私钥认证（仅 SSH） -->
+        <div v-if="form.type === 'ssh' && form.authType === 'privateKey'" class="mb-3">
           <label class="form-label fw-bold">{{ t('connection.privateKeyContent') }}</label>
           <textarea class="form-control" v-model="form.privateKey" rows="5" :placeholder="t('connection.privateKeyPlaceholder')"></textarea>
           <div class="mt-2">
@@ -111,8 +126,8 @@
         </div>
       </div>
 
-      <!-- 高级选项（可选）：目标平台 / RDP 窗格等 -->
-      <div class="card mb-3">
+      <!-- 高级选项（可选）：SSH / RDP / ADB 各自才有内容，本机桌面无需显示 -->
+      <div class="card mb-3" v-if="form.type === 'ssh' || form.type === 'rdp' || form.type === 'adb'">
         <div class="card-header" @click="showAdvanced = !showAdvanced" style="cursor: pointer;">
           <i class="bi bi-sliders2 me-1"></i>{{ t('connection.advancedOptions') }}
           <span v-if="hasAdvanced" class="badge bg-secondary ms-2"><i class="bi bi-check2"></i></span>
@@ -146,6 +161,14 @@
               </div>
             </div>
             <small class="form-text text-muted d-block mt-2"><i class="bi bi-info-circle me-1"></i>{{ t('connection.rdpHint') }}</small>
+          </div>
+          <div v-if="form.type === 'adb'">
+            <div class="fw-bold mb-2"><i class="bi bi-phone me-1"></i>{{ t('connection.adbSettings') }}</div>
+            <div class="mb-3">
+              <label class="form-label">{{ t('connection.adbPath') }}</label>
+              <input type="text" class="form-control form-control-sm" v-model="adbOptions.adbPath" placeholder="留空则使用 PATH 中的 adb">
+            </div>
+            <small class="form-text text-muted d-block"><i class="bi bi-info-circle me-1"></i>{{ t('connection.adbHint') }}</small>
           </div>
         </div>
       </div>
@@ -323,8 +346,8 @@
         </div>
       </div>
 
-      <!-- 代理配置（SSH / RDP 通用），默认收起 -->
-      <div class="card mb-3">
+      <!-- 代理配置（SSH / RDP 通用），本机/本机桌面/ADB 不走网络代理 -->
+      <div class="card mb-3" v-if="form.type === 'ssh' || form.type === 'rdp'">
         <div class="card-header" @click="showProxyConfig = !showProxyConfig" style="cursor: pointer;">
           <i class="bi bi-shuffle me-1"></i>{{ t('connection.proxyConfig') }}
           <span v-if="proxyOptions.mode !== 'direct'" class="badge bg-secondary ms-2">{{ proxyModeLabel }}</span>
@@ -380,7 +403,7 @@
 
       <!-- 操作按钮 -->
       <div class="d-flex justify-content-between">
-        <button type="button" class="btn btn-outline-secondary" @click="testConn" :disabled="testing">
+        <button v-if="form.type !== 'adb'" type="button" class="btn btn-outline-secondary" @click="testConn" :disabled="testing">
           <span v-if="testing" class="spinner-border spinner-border-sm me-1"></span>
           <i v-else class="bi bi-plug me-1"></i>
           {{ testing ? t('connection.testing') : t('connection.testConnection') }}
@@ -442,7 +465,7 @@ const defaultForm = () => ({
   name: '',
   group: '',
   tags: [] as string[],
-  type: 'ssh' as 'ssh' | 'rdp' | 'local',
+  type: 'ssh' as 'ssh' | 'rdp' | 'local' | 'adb',
   host: '',
   port: 22,
   username: 'root',
@@ -588,11 +611,11 @@ let skipTypeWatch = false;
 watch(() => form.type, (newType, oldType) => {
   if (skipTypeWatch || newType === oldType) return;
   if (newType === 'rdp') {
-    if (form.port === 22) form.port = 3389;
+    if (form.port === 22 || form.port === 0) form.port = 3389;
     if (form.username === 'root') form.username = '';
     form.authType = 'password';
   } else if (newType === 'ssh') {
-    if (form.port === 3389) form.port = 22;
+    if (form.port === 3389 || form.port === 0) form.port = 22;
     if (form.username === '') form.username = 'root';
     if (form.authType === 'password' && !form.password) form.authType = 'auto';
   }
@@ -600,13 +623,16 @@ watch(() => form.type, (newType, oldType) => {
 
 const isRdp = computed(() => (form.type as string) === 'rdp');
 
-// RDP 专用配置（保存时写入 options.rdp / options.guacd）
+// RDP 专用配置（保存时写入 options.rdp）
 const rdpOptions = reactive({ domain: '', width: 1280, height: 800 });
+// Android 专用配置（保存时写入 options.adb）
+const adbOptions = reactive({ device: '', fps: 8, adbPath: '' });
 const hasAdvanced = computed(() =>
   form.platform !== 'auto' ||
   !!rdpOptions.domain ||
   rdpOptions.width !== 1280 ||
-  rdpOptions.height !== 800
+  rdpOptions.height !== 800 ||
+  !!adbOptions.device || !!adbOptions.adbPath || adbOptions.fps !== 8
 );
 
 const connectionService = new ConnectionService();
@@ -664,6 +690,11 @@ function open(connection?: any) {
     rdpOptions.height = rOpts.height || 800;
     // RDP 连接默认端口 3389
     if (connection.type === 'rdp' && !connection.port) form.port = 3389;
+    // Android (adb) 配置回填
+    const aOpts = connection.options?.adb || {};
+    adbOptions.device = aOpts.device || '';
+    adbOptions.fps = aOpts.fps || 8;
+    adbOptions.adbPath = aOpts.adbPath || '';
     showAdvanced.value = hasAdvanced.value;
   } else {
     editingConnection.value = null;
@@ -681,6 +712,9 @@ function open(connection?: any) {
     rdpOptions.domain = '';
     rdpOptions.width = 1280;
     rdpOptions.height = 800;
+    adbOptions.device = '';
+    adbOptions.fps = 8;
+    adbOptions.adbPath = '';
   }
   // 代理配置默认收起，即使编辑已有代理的连接
   showProxyConfig.value = false;
@@ -711,19 +745,29 @@ async function saveConnection() {
     toast.warning(t('connection.nameRequired'));
     return;
   }
-  if (!form.host || !form.username) {
+  if ((form.type === 'ssh' || form.type === 'rdp') && (!form.host || !form.username)) {
     toast.warning(t('connection.hostUsernameRequired'));
     return;
   }
-  for (const rule of portForwards.value) {
-    if (!rule.listenPort || !rule.targetPort || rule.listenPort < 1 || rule.listenPort > 65535 || rule.targetPort < 1 || rule.targetPort > 65535) {
-      toast.warning(t('connection.pfInvalidPort'));
-      return;
+  const usesNetwork = form.type === 'ssh' || form.type === 'rdp';
+  if (usesNetwork) {
+    for (const rule of portForwards.value) {
+      if (!rule.listenPort || !rule.targetPort || rule.listenPort < 1 || rule.listenPort > 65535 || rule.targetPort < 1 || rule.targetPort > 65535) {
+        toast.warning(t('connection.pfInvalidPort'));
+        return;
+      }
     }
+    if (!proxyValid()) return;
+    syncProxyToForm();
+    (form as any).portForwards = form.type === 'ssh'
+      ? portForwards.value.map(r => ({ ...r, enabled: r.enabled !== false }))
+      : [];
+  } else {
+    // 本机桌面 / 本机 Shell / ADB 不走网络代理，也没有端口转发
+    (form as any).proxy = { ...defaultProxy(), mode: 'direct' as ProxyMode };
+    (form as any).portForwards = [];
+    portForwards.value = [];
   }
-  if (!proxyValid()) return;
-  syncProxyToForm();
-  (form as any).portForwards = portForwards.value.map(r => ({ ...r, enabled: r.enabled !== false }));
   saving.value = true;
   try {
     // RDP 连接：写入 rdp 配置（IronRDP-WASM 直连，无需 guacd），固定密码认证，默认端口 3389
@@ -735,19 +779,22 @@ async function saveConnection() {
         rdp: { ...rdpOptions },
       };
     }
-    // 将保活配置写入 options（仅 SSH 有意义）
-    if (keepaliveEnabled.value) {
+    // Android 连接：写入设备序列号/帧率/adb 路径，不要求主机与账号
+    if (form.type === 'adb') {
+      form.host = '';
+      form.username = '';
+      form.authType = 'password';
       form.options = {
         ...form.options,
-        keepaliveInterval: keepaliveInterval.value,
-        keepaliveCountMax: keepaliveCountMax.value,
+        adb: { ...adbOptions },
       };
-    } else {
-      // 禁用保活：设置 keepaliveInterval 为 0 表示不发送心跳
+    }
+    // 保活配置仅 SSH 有意义；其他类型清掉历史残留字段
+    if (form.type === 'ssh') {
       form.options = {
         ...form.options,
-        keepaliveInterval: 0,
-        keepaliveCountMax: 0,
+        keepaliveInterval: keepaliveEnabled.value ? keepaliveInterval.value : 0,
+        keepaliveCountMax: keepaliveEnabled.value ? keepaliveCountMax.value : 0,
       };
     }
     if (editingConnection.value) {
@@ -770,8 +817,10 @@ async function testConn() {
     toast.warning(t('connection.hostUsernameTestRequired'));
     return;
   }
-  if (!proxyValid()) return;
-  syncProxyToForm();
+  if (form.type === 'ssh' || form.type === 'rdp') {
+    if (!proxyValid()) return;
+    syncProxyToForm();
+  }
   testing.value = true;
   try {
     const result = await connectionService.testConnection({ ...form } as any);

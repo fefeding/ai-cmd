@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- 宿主兼容：对话能力探测改为“命令能力优先、宿主名辅助”，新增 Kiro / Qoder 兜底（没有可探测聊天命令时复制上下文并提示手动粘贴）；原生 VSCode 中 Cline / Continue / Roo Code 仍优先聚焦各自输入框。
+- MCP server 支持 2026-07-28 双时代协议：`server/discover` + 逐请求 `_meta` 版本校验（未知版本返回 -32022 与 supported 列表），旧版 `initialize` 握手保持可用。
+- 「添加到 AI 对话」的引用新增 `[mcp]`：随引用携带临时 stdio MCP 入口，与 `[bridge]` 一样不写、不改宿主 MCP 配置；服务重启 / 端口变化后重新添加引用即可，避免长期注册造成 MCP 污染。
+- 破坏性操作提示增强：MCP 工具说明、对话上下文与原生工具确认弹窗均要求先读屏幕并说明具体影响；补充宿主探测、协议握手与 GUI 工具白名单回归测试。
+- 修复 Android 会话被误判为远程桌面导致 `adb_*` 工具全部不可用的问题：绑定信息改用前端注册时声明的 `kind` 区分 adb / 桌面，工具白名单由工具定义派生，`rdp_batch` 子步骤按会话类型校验，杜绝桌面 batch 夹带 `adb_shell`、Android batch 夹带桌面专属工具。
+- 「添加到 AI 对话」的绑定随会话关闭自动失效；移除 `aicmd.keepBackendWhenBound` 设置，所有面板关闭后即停止后端。`server/discover` 只声明已实现的 `tools` 能力，不再虚报 `resources` / `prompts`。
+- 新增**本机桌面**：本地 Shell 连接且后端支持时工具栏出现「打开本机桌面」，以虚拟连接打开面板；不作为可保存连接，连接编辑器与连接树均不展示。面板内置 AI 对话并支持「添加到 AI 对话」，控制通道按桌面 GUI 会话注册。
+- 本机桌面改为**默认观看 + 显式控制**：鼠标划过预览区不再抢系统光标；点击「控制本机桌面」后使用 Pointer Lock 与相对位移接管键鼠，`Esc`、失焦、解锁或切 tab 立即释放并补发按键释放。Electron 端进入控制时自动最小化窗口避免递归镜像，全局 `Esc` 恢复窗口。
+- 本机桌面连接失败不再自动重连，失败页提供屏幕录制 / 辅助功能检查与系统设置入口，并明确不要用 `sudo` 启动服务；生产服务需 `AICMD_LOCAL_DESKTOP=1` 显式开启。
+
 ## 1.1.7
 
 - 修复 macOS 客户端打包配置：`electron-builder.json` 的 `NSLocalNetworkUsageDescription` 字段从非法的 `extendsInfo.plist` 改为 `extendInfo`，恢复 win/mac/linux 三平台客户端构建。

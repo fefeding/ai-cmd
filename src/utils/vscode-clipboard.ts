@@ -11,7 +11,7 @@
  *
  * 非 VSCode（桌面 Electron / 浏览器）环境回落原有实现，行为不变。
  */
-import { isVscodeThemeHost } from './vscode-theme';
+import { getVscodeParentOrigin, isVscodeThemeHost } from './vscode-theme';
 
 /** 运行在 VSCode WebView 的跨源 iframe 中（且无 Electron preload） */
 export function isVscodeWebviewRuntime(): boolean {
@@ -52,7 +52,7 @@ function ensureBridge(): void {
 
 function postToHost(msg: any): void {
   try {
-    window.parent?.postMessage(msg, '*');
+    window.parent?.postMessage(msg, getVscodeParentOrigin());
   } catch {
     /* ignore */
   }

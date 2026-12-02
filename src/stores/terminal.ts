@@ -229,6 +229,46 @@ export const useTerminalStore = defineStore('terminal', {
       return tab;
     },
 
+    // 从本地 Shell 打开本机桌面：复用同一个虚拟连接，避免重复开 tab
+    openLocalDesktop() {
+      const LOCAL_DESKTOP_ID = '__local_desktop__';
+      const existing = this.tabs.find(t => t.connectionId === LOCAL_DESKTOP_ID);
+      if (existing) {
+        this.activeTabId = existing.id;
+        return existing;
+      }
+      const tabId = `tab-local-desktop-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
+      const tab: TerminalTab = {
+        id: tabId,
+        connectionId: LOCAL_DESKTOP_ID,
+        connectionName: t('app.localDesktop'),
+        status: 'connecting',
+        cols: 80,
+        rows: 24,
+      };
+      this.tabs.push(tab);
+      this.activeTabId = tabId;
+      return tab;
+    },
+
+    // 本机桌面虚拟连接（不保存到连接列表）
+    getLocalDesktopConnection(): ConnectionEntity {
+      return {
+        id: '__local_desktop__',
+        name: t('app.localDesktop'),
+        type: 'local-desktop',
+        host: '',
+        username: '',
+        shell: '',
+        terminal: {
+          cols: 80, rows: 24, fontSize: 14,
+          fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+          theme: 'dark',
+          cursorStyle: 'block' as 'block' | 'underline' | 'bar',
+        },
+      };
+    },
+
     // 获取本地 Shell 连接信息（虚拟连接，不保存）
     getLocalShellConnection(): ConnectionEntity {
       return {

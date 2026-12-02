@@ -70,6 +70,28 @@ const api = {
   getRdpProxyUrl(connectionId) {
     return ipcRenderer.invoke('rdp:proxyUrl', connectionId);
   },
+  /** 获取本机桌面帧/输入的本地代理地址 */
+  getLocalDesktopProxyUrl() {
+    return ipcRenderer.invoke('desktop:proxyUrl');
+  },
+  /** 进入本机桌面控制模式：最小化窗口并注册全局 Esc 恢复 */
+  beginLocalDesktopControl() {
+    return ipcRenderer.invoke('desktop:control-begin');
+  },
+  /** 退出本机桌面控制模式：恢复窗口并释放全局 Esc */
+  endLocalDesktopControl(notifyRenderer = true) {
+    return ipcRenderer.invoke('desktop:control-end', notifyRenderer);
+  },
+  /** 监听主进程通过全局 Esc 触发的控制退出 */
+  onLocalDesktopControlExit(callback) {
+    const handler = () => callback();
+    ipcRenderer.on('desktop:control-exit', handler);
+    return () => ipcRenderer.removeListener('desktop:control-exit', handler);
+  },
+  /** 获取 Android (adb) 帧/输入/ shell 的本地代理地址 */
+  getAdbProxyUrl(connectionId) {
+    return ipcRenderer.invoke('adb:proxyUrl', connectionId);
+  },
 };
 
 // 剪贴板操作

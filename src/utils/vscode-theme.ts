@@ -26,6 +26,24 @@ export interface VscodeThemePayload {
 
 type Listener = (payload: VscodeThemePayload) => void;
 
+/**
+ * VSCode 扩展壳（父窗口）的源。Chromium 提供 ancestorOrigins，可用于替代
+ * postMessage(..., '*')；拿不到时保留通配符，避免旧版 WebView 失效。
+ */
+export function getVscodeParentOrigin(): string {
+  try {
+    const ancestors = (window.location as any).ancestorOrigins;
+    if (ancestors && ancestors.length) return String(ancestors[ancestors.length - 1]);
+  } catch { /* WebView 不支持时回退 */ }
+  return '*';
+}
+
+/** 只接受来自扩展壳父窗口（且源匹配）的桥接消息，忽略 iframe 自身回显 */
+export function isFromVscodeParent(e: MessageEvent): boolean {
+  return !!e.source && e.source === window.parent
+    && (getVscodeParentOrigin() === '*' || e.origin === getVscodeParentOrigin());
+}
+
 /** xterm 主题（结构同 @xterm/xterm 的 ITheme，这里不引类型避免耦合） */
 export interface TerminalTheme {
   background: string;
@@ -264,7 +282,7 @@ function handlePayload(raw: any): void {
 /** 请求扩展壳重新下发一次主题（首帧壳可能先于页面监听发送） */
 function requestTheme(): void {
   try {
-    window.parent?.postMessage({ type: 'aicmd-vscode-theme-request' }, '*');
+    window.parent?.postMessage({ type: 'aicmd-vscode-theme-request' }, getVscodeParentOrigin());
   } catch {
     /* 忽略 */
   }

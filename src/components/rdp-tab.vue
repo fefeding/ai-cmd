@@ -12,11 +12,35 @@
       <button class="rdp-btn" title="下载远程文件" @click="fileTransfer.downloadFiles()" :disabled="status !== 'connected' || pendingDownloads.length === 0">
         <i class="bi bi-download"></i>
       </button>
+      <button class="rdp-btn" :title="t('rdp.screenshot')" @click="saveScreenshot" :disabled="status !== 'connected'">
+        <i class="bi bi-camera"></i>
+      </button>
+      <button
+        class="rdp-btn"
+        :class="{ recording: isRecording }"
+        :title="recorderSupported ? (isRecording ? t('rdp.stopRecord') : t('rdp.startRecord')) : t('rdp.recordUnsupported')"
+        @click="toggleRecording"
+        :disabled="status !== 'connected' || !recorderSupported"
+      >
+        <i class="bi" :class="isRecording ? 'bi-stop-circle' : 'bi-record-circle'"></i>
+      </button>
+      <span v-if="isRecording" class="rdp-rec-indicator">
+        <i class="bi bi-record-circle"></i>{{ recordTimeText }} · {{ recordSizeText }}
+      </span>
       <button class="rdp-btn" :title="t('rdp.reconnect')" @click="reconnect">
         <i class="bi bi-arrow-clockwise"></i>
       </button>
       <button v-if="status === 'connected'" class="rdp-btn" :class="{ active: showAIChat }" title="AI 操作桌面" @click="showAIChat = !showAIChat">
         <i class="bi bi-robot"></i>
+      </button>
+      <button
+        v-if="status === 'connected'"
+        class="rdp-btn"
+        :class="{ active: aiOverlayEnabled }"
+        :title="t('rdp.aiOverlay')"
+        @click="toggleAiOverlay"
+      >
+        <i class="bi bi-binoculars"></i>
       </button>
       <button v-if="chatAvailable && status === 'connected'" class="rdp-btn" title="添加到 AI 对话" @click="handleAddToChat">
         <i class="bi bi-chat-square-text"></i>
@@ -32,6 +56,7 @@
     <div class="rdp-body">
       <div class="rdp-viewport" ref="viewportEl">
         <canvas ref="canvasEl" class="rdp-canvas" tabindex="0"></canvas>
+        <canvas ref="overlayCanvasEl" class="rdp-overlay-canvas"></canvas>
       </div>
       <div v-show="showAIChat" class="rdp-ai-wrapper">
         <div class="rdp-ai-shell-bar">
@@ -102,7 +127,13 @@ import {
 import { connectWithTunnelCapture } from '@/utils/rdp-ws-capture';
 import { readClipboard, writeClipboard } from '@/utils/vscode-clipboard';
 import { ocrFindText } from '@/utils/rdp-ocr';
-import { isVscodeThemeHost } from '@/utils/vscode-theme';
+import { toast } from '@/utils/toast';
+import { createRdpRecorder, isRecorderSupported } from '@/utils/rdp-recorder';
+import type { RdpRecorder, RdpRecorderState } from '@/utils/rdp-recorder';
+import { saveBlob, timestampedFileName } from '@/utils/save-blob';
+import { createRdpAiOverlay } from '@/utils/rdp-ai-overlay';
+import type { RdpAiOverlay } from '@/utils/rdp-ai-overlay';
+import { getVscodeParentOrigin, isVscodeThemeHost } from '@/utils/vscode-theme';
 import type { ConnectionEntity } from '@/typings/connection';
 
 const props = defineProps<{
@@ -121,6 +152,9 @@ const { t } = useI18n();
 const rootEl = ref<HTMLElement | null>(null);
 const viewportEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
+const overlayCanvasEl = ref<HTMLCanvasElement | null>(null);
+const aiOverlayEnabled = ref(false);
+let aiOverlay: RdpAiOverlay | null = null;
 const aiChatRef = ref<any>(null);
 const showAIChat = ref(false);
 const aiSessionId = computed(() => `rdp-${props.tabId}`);
@@ -147,6 +181,101 @@ const statusText = computed(() => {
   if (status.value === 'error') return t('tab.error');
   return t('tab.disconnected');
 });
+
+// ===== 截图保存 / 录屏 =====
+const recorderSupported = isRecorderSupported();
+const isRecording = ref(false);
+const recordElapsed = ref(0);
+const recordBytes = ref(0);
+const recordTimeText = computed(() => {
+  const total = Math.floor(recordElapsed.value / 1000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(Math.floor(total / 60))}:${p(total % 60)}`;
+});
+const recordSizeText = computed(() => {
+  const mb = recordBytes.value / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(recordBytes.value / 1024))} KB`;
+});
+let recorder: RdpRecorder | null = null;
+
+function ensureAiOverlay(): RdpAiOverlay {
+  if (!aiOverlay) {
+    aiOverlay = createRdpAiOverlay({
+      getCanvas: () => canvasEl.value,
+      getOverlayCanvas: () => overlayCanvasEl.value,
+    });
+  }
+  return aiOverlay;
+}
+
+function toggleAiOverlay() {
+  aiOverlayEnabled.value = !aiOverlayEnabled.value;
+  const overlay = ensureAiOverlay();
+  overlay.syncSize();
+  overlay.setEnabled(aiOverlayEnabled.value);
+}
+
+function onRecorderState(s: RdpRecorderState) {
+  isRecording.value = s.recording;
+  recordElapsed.value = s.elapsedMs;
+  recordBytes.value = s.bytes;
+  ensureAiOverlay().setRecording(s.recording);
+}
+
+function ensureRecorder(): RdpRecorder | null {
+  if (recorder) return recorder;
+  recorder = createRdpRecorder({
+    getCanvas: () => canvasEl.value,
+    // 录屏始终录合成画布：开关开着时把 AI 操作标记一起录进去
+    getRecordCanvas: () => ensureAiOverlay().getCompositeCanvas(),
+    namePrefix: props.connection?.name || props.connection?.host || 'remote',
+    onState: onRecorderState,
+    onSaved: (filename) => toast.success(`${t('rdp.recordSaved')}: ${filename}`),
+    onError: (msg) => toast.error(msg),
+  });
+  return recorder;
+}
+
+/** 截图保存：叠加层开启时保存用户实际看到的画面（RDP 画面 + AI 标记） */
+function captureForSave(): HTMLCanvasElement | null {
+  const canvas = canvasEl.value;
+  if (!canvas) return null;
+  if (!aiOverlayEnabled.value || !overlayCanvasEl.value) return canvas;
+  aiOverlay?.syncSize();
+  const out = document.createElement('canvas');
+  out.width = canvas.width;
+  out.height = canvas.height;
+  const ctx = out.getContext('2d');
+  if (!ctx) return canvas;
+  ctx.drawImage(canvas, 0, 0);
+  ctx.drawImage(overlayCanvasEl.value, 0, 0);
+  return out;
+}
+
+/** 整屏无损 PNG 截图，保存到本地 */
+function saveScreenshot() {
+  const canvas = captureForSave();
+  if (!canvas || status.value !== 'connected') return;
+  canvas.toBlob((blob) => {
+    if (!blob) { toast.error(t('rdp.screenshotFailed')); return; }
+    const filename = timestampedFileName(`aicmd-rdp-${props.connection?.name || props.connection?.host || 'remote'}`, 'png');
+    void saveBlob(blob, filename).then((saved) => {
+      if (saved) toast.success(`${t('rdp.screenshotSaved')}: ${filename}`);
+    }).catch((err: any) => toast.error(`${t('rdp.screenshotFailed')}: ${err?.message || String(err)}`));
+  }, 'image/png');
+}
+
+function toggleRecording() {
+  const r = ensureRecorder();
+  if (!r) return;
+  if (r.isRecording()) {
+    r.stop();
+  } else {
+    // captureStream 会锁定当前轨道尺寸，启动前先让合成画布与桌面同尺寸
+    ensureAiOverlay().syncSize();
+    if (r.start()) toast.info(t('rdp.recordStarted'));
+  }
+}
 
 let wasmReady = false;
 let connecting = false;
@@ -338,6 +467,8 @@ async function ensureWasm(): Promise<void> {
 function setStatus(s: typeof status.value, err?: string) {
   status.value = s;
   if (err) errorMessage.value = err;
+  // 远程断开 / 出错时自动收尾录屏，保留已录制内容
+  if ((s === 'disconnected' || s === 'error') && recorder?.isRecording()) recorder.stop();
   emit('status-change', s);
 }
 
@@ -674,6 +805,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
               height: shot.height,
             }
           : undefined;
+        if (region) aiOverlay?.region(region, 'AI 查看区域');
         result = {
           image: shot?.image,
           width: shot?.width ?? canvasEl.value?.width,
@@ -690,6 +822,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
         const x = Math.max(0, Math.round(Number(params.x) || 0));
         const y = Math.max(0, Math.round(Number(params.y) || 0));
         const clicks = params.doubleClick ? 2 : 1;
+        aiOverlay?.click(x, y, button, !!params.doubleClick);
         for (let i = 0; i < clicks && !controlCancelled; i++) {
           const move = new InputTransaction();
           move.addEvent(DeviceEvent.mouseMove(x, y));
@@ -708,6 +841,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
       }
       case 'type': {
         const text = String(params.text || '');
+        aiOverlay?.caption(`AI 输入：${text || '(空)'}`);
         for (const ch of text) {
           if (controlCancelled) break;
           const code = codeForKey(ch);
@@ -725,6 +859,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
         const modCodes: Record<string, string> = { ctrl: 'ControlLeft', shift: 'ShiftLeft', alt: 'AltLeft', meta: 'MetaLeft' };
         const downMods = mods.map((m: string) => modCodes[m]).filter(Boolean);
         const code = codeForKey(String(params.key || ''));
+        aiOverlay?.caption(`AI 按键：${[...mods, String(params.key || '')].filter(Boolean).join(' + ')}`);
         sendKeyEvents(downMods.map((c: string) => ({ code: c, down: true })));
         sendKeyEvents([{ code, down: true }, { code, down: false }]);
         sendKeyEvents(downMods.reverse().map((c: string) => ({ code: c, down: false })));
@@ -734,6 +869,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
       case 'scroll': {
         const dy = Number(params.deltaY) || 0;
         const dx = Number(params.deltaX) || 0;
+        aiOverlay?.caption(`AI 滚动：${dx !== 0 ? (dx > 0 ? '→' : '←') : (dy > 0 ? '↓' : '↑')}`);
         const tx = new InputTransaction();
         if (dy !== 0) tx.addEvent(DeviceEvent.wheelRotations(true, dy > 0 ? -1 : 1, 1));
         if (dx !== 0) tx.addEvent(DeviceEvent.wheelRotations(false, dx > 0 ? -1 : 1, 1));
@@ -742,6 +878,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
         break;
       }
       case 'clipboard': {
+        aiOverlay?.caption('AI 已写入远程剪贴板');
         await syncLocalClipboard(String(params.text || ''));
         result = { clipboardUpdated: true };
         break;
@@ -761,6 +898,15 @@ async function executeRdpControl(id: string, method: string, params: any) {
         const region = params.region;
         const offsetX = region ? Math.max(0, Math.round(Number(region.x) || 0)) : 0;
         const offsetY = region ? Math.max(0, Math.round(Number(region.y) || 0)) : 0;
+        if (region) {
+          aiOverlay?.region({
+            x: offsetX,
+            y: offsetY,
+            width: Math.max(1, Math.round(Number(region.width) || 0)),
+            height: Math.max(1, Math.round(Number(region.height) || 0)),
+          }, 'AI 识别区域');
+        }
+        aiOverlay?.caption(`AI 查找：${String(params.text || '') || '(空)'}`);
         result = {
           ...ocr,
           words: ocr.words.map((w) => ({
@@ -777,6 +923,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
         const raw = String(params.dataBase64 || '');
         if (!raw) throw new Error('Empty dataBase64');
         const bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+        aiOverlay?.caption(`AI 上传文件：${name}`);
         fileTransfer.initiateFilesUpload([new File([bytes], name)]);
         result = { uploadInitiated: true, name };
         break;
@@ -797,6 +944,7 @@ async function executeRdpControl(id: string, method: string, params: any) {
 /** AIChat 代码块里的「执行」对 RDP 语义化为：写入剪贴板 + 发送 Ctrl+V */
 async function handleAIChatCommand({ command }: { command: string; execute: boolean }) {
   if (status.value !== 'connected' || !session) return;
+  aiOverlay?.caption('AI 粘贴文本到远程桌面');
   fileTransfer.setFileCopyMode(false);
   await syncLocalClipboard(command);
   sendKeyEvents([
@@ -1073,6 +1221,12 @@ function fitDisplay() {
   canvas.style.height = `${Math.floor(canvas.height * scale)}px`;
   canvas.style.transform = '';
   canvas.style.transformOrigin = '';
+  // 叠加层与 RDP 画布同尺寸、同中心，坐标可 1:1 对齐
+  const overlay = overlayCanvasEl.value;
+  if (overlay) {
+    overlay.style.width = canvas.style.width;
+    overlay.style.height = canvas.style.height;
+  }
 }
 
 function enterCssFullscreen() {
@@ -1105,7 +1259,7 @@ function exitCssFullscreen() {
 /** VSCode 扩展宿主下请扩展切换窗口级全屏（webview 内的原生 Fullscreen API 不可用） */
 function requestVscodeFullscreen(active: boolean): void {
   try {
-    window.parent?.postMessage({ type: 'aicmd-fullscreen-request', active }, '*');
+    window.parent?.postMessage({ type: 'aicmd-fullscreen-request', active }, getVscodeParentOrigin());
   } catch { /* ignore */ }
 }
 
@@ -1218,8 +1372,16 @@ function reconnect() {
   start();
 }
 
-function cleanup(emitClose = true) {
+function cleanup(emitClose = true, discardRecording = false) {
   disposed = true;
+  // 卸载时丢弃半截录像，重连 / 切换连接时保存已录制内容
+  recorder?.dispose(discardRecording);
+  recorder = null;
+  aiOverlay?.setRecording(false);
+  aiOverlay?.reset();
+  isRecording.value = false;
+  recordElapsed.value = 0;
+  recordBytes.value = 0;
   cleanupAIChannel();
   // 让仍在飞行的 start() 结果失效，并释放 connecting 锁，重连才能立即发起
   startSeq++;
@@ -1267,7 +1429,9 @@ onBeforeUnmount(() => {
   if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
   chatCapabilityUnsub?.();
   chatCapabilityUnsub = null;
-  cleanup();
+  cleanup(true, true);
+  aiOverlay?.dispose();
+  aiOverlay = null;
 });
 watch(() => props.connection?.id, () => {
   cleanup(false);
@@ -1292,6 +1456,8 @@ watch(() => props.active, (active) => {
 .rdp-btn:hover:not(:disabled) { background: #3a3a3a; }
 .rdp-btn.active { background: #3a3a3a; color: #8ab4f8; }
 .rdp-btn:disabled { opacity: 0.4; cursor: default; }
+.rdp-btn.recording { color: #ff6b6b; background: #3a2222; }
+.rdp-rec-indicator { display: inline-flex; align-items: center; gap: 4px; color: #ff8a8a; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rdp-file-input { display: none; }
 .rdp-body { flex: 1; display: flex; min-height: 0; }
 .rdp-ai-wrapper { width: 380px; flex-shrink: 0; border-left: 1px solid #333; overflow: hidden; display: flex; flex-direction: column; }
@@ -1303,6 +1469,7 @@ watch(() => props.active, (active) => {
 .rdp-paste-sink { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; border: none; padding: 0; resize: none; }
 .rdp-viewport { flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center; background: #000; position: relative; min-height: 0; }
 .rdp-canvas { outline: none; flex-shrink: 0; display: block; }
+.rdp-overlay-canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; }
 .rdp-overlay { position: absolute; inset: 34px 0 0 0; display: flex; align-items: center; justify-content: center; background: rgba(26,26,26,0.85); color: #ccc; font-size: 13px; z-index: 5; }
 .rdp-error { color: #f0b7b7; }
 .rdp-disconnected { gap: 4px; color: #ccc; }

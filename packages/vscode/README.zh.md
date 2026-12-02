@@ -16,7 +16,8 @@
 |---|---|
 | **SSH 与本地终端** | 基于 `ssh2` / `node-pty` 的完整 xterm.js 终端（256 色、多标签页、自动重连） |
 | **Windows 远程桌面（RDP）** | 浏览器内 IronRDP-WASM 图形桌面——**无需 guacd、无需本地 RDP 客户端、目标机无需安装第三方软件**。支持鼠标/键盘、全屏、剪贴板同步和文件传输。 |
-| **能操控机器的 AI Agent** | 一个 Agent、两种操控方式：**Shell 操控**——读取终端输出、执行命令/脚本并迭代直到完成；**GUI 操控**——看懂 Windows 桌面、读取屏幕文字（OCR / 剪贴板）、点击、输入、打开网址、通过 12 个 `rdp_*` 工具传输文件。内置对话与编辑器「添加到 AI 对话」均可用。兼容 OpenAI function calling（OpenAI / DeepSeek / 通义千问或任意兼容端点）。 |
+| **本机桌面（同一台机器）** | 本地 Shell 连接后，从工具栏查看运行 AICmd 的这台机器——默认只观看，点击后进入控制模式，按 `Esc` 释放。不是可保存连接。 |
+| **能操控机器的 AI Agent** | 一个 Agent、两种操控方式：**Shell 操控**——读取终端输出、执行命令/脚本并迭代直到完成；**GUI 操控**——看懂 Windows 桌面或 Android 手机画面、读取屏幕文字（OCR / 剪贴板）、点击/点按、输入、打开网址，通过 16 个 `rdp_*` 工具与 7 个 `adb_*` 工具操作与传输文件。内置对话与编辑器「添加到 AI 对话」均可用。兼容 OpenAI function calling（OpenAI / DeepSeek / 通义千问或任意兼容端点）。 |
 | **Skills 技能** | 内置运维操作手册，并支持自定义 `/skill` Markdown 技能 |
 | **文件传输** | SFTP 上传/下载、`rz` / `sz` ZMODEM 原生另存对话框、RDP CLIPRDR 文件复制——本机复制后在远程桌面按 `Ctrl/Cmd + V`，或使用工具栏上传/下载按钮 |
 | **命令审计与回放** | AI 执行的每条命令都记录输出、耗时和状态；支持时间线、统计与 JSON / CSV 导出 |
@@ -32,6 +33,7 @@
 
 1. 安装扩展（从插件市场安装，或执行 `code --install-extension fefeding.vscode-aicmd`），然后点击活动栏中的 **AICmd** 图标。
 2. 点击 **打开本地 Shell** 进入本地终端，或点击 **+** 新增连接：
+   - **本机桌面**：本地 Shell 连接后，后端支持时工具栏会出现「打开本机桌面」。默认只观看；点击「控制本机桌面」接管输入，按 `Esc` 释放。
    - **SSH**：填写主机、端口（22）、密码 / 私钥 → 打开终端；
    - **Windows 远程桌面（RDP）**：填写主机、端口（3389）、用户名 / 密码 → 打开图形桌面。
    在视图中点击连接即可打开。
@@ -52,12 +54,14 @@
 ```
 VSCode 扩展宿主
   └─ 子进程：node server.js --port <随机可用端口>   （复用项目根后端，绑定 127.0.0.1）
-        ├─ REST API        /api/**
-        ├─ 终端 WS         /ws/terminal   （JSON 协议，ssh2 / node-pty）
-        └─ RDP 隧道 WS     /ws/rdp        （二进制 RDCleanPath 字节 → Windows:3389）
+        ├─ REST API         /api/**
+        ├─ 终端 WS          /ws/terminal       （JSON 协议，ssh2 / node-pty）
+        ├─ RDP 隧道 WS      /ws/rdp            （二进制 RDCleanPath 字节 → Windows:3389）
+        └─ 本机桌面 WS      /ws/local-desktop  （帧与输入，目标为运行 AICmd 的机器）
   └─ WebView（iframe → http://127.0.0.1:<port>/）   （同源前端 SPA）
         ├─ SSH / 本地 → xterm.js 终端
-        └─ RDP        → IronRDP-WASM（浏览器内协议栈 + Canvas 渲染）
+        ├─ RDP        → IronRDP-WASM（浏览器内协议栈 + Canvas 渲染）
+        └─ 本机桌面   → 桌面帧 + 显式控制模式输入
 ```
 
 - 后端作为 **子进程** 复用项目根目录的 `server.js`，因此所有功能原样复用。
@@ -71,6 +75,7 @@ VSCode 扩展宿主
 - 发布版扩展已自带前端、后端运行时和 RDP WASM 模块——**无需单独安装 AICmd、guacd 或 RDP 客户端**。只有源码开发才需要本地构建，见[本地开发](#本地开发)。
 - 需要 Node.js 启动后端。扩展会自动查找 `node`（见[环境变量](#环境变量)），通常无需设置。
 - RDP：目标 Windows 需**启用远程桌面**且 TCP 3389 可达，其余由扩展的 WASM 客户端处理。
+- 本机桌面（macOS）：需要为运行后端的程序（Node.js / VS Code / CodeBuddy / 终端）授予「屏幕录制」与「辅助功能」权限并重启程序；不要用 `sudo` 启动服务。生产服务必须设置 `AICMD_LOCAL_DESKTOP=1` 才启用，Vite 开发模式默认开启。
 
 ## 安装扩展
 
@@ -149,6 +154,12 @@ code --install-extension aicmd.vsix
 
 **桌面工具**：本对话与在 RDP 面板上通过「添加到 AI 对话」绑定的编辑器对话共用同一套 12 个工具和同样的结果格式。`rdp_screenshot`（可选 `quality`/`region`）、`rdp_click`、`rdp_type`、`rdp_key`、`rdp_scroll`、`rdp_clipboard`、`rdp_upload` 用于观察和输入；`rdp_open_url`、`rdp_paste`、`rdp_batch`、`rdp_wait_for` 是一步式组合工具；`rdp_wait` 为固定等待。截图以图片形式交给模型（MCP image content / 下一轮图片附件），不是 base64 文本。`rdp_batch` 失败会返回 `failedIndex` 和已执行步骤；`rdp_wait_for` 在画面持续动画时返回 `stable=false` 与原因。`rdp_open_url` 在**远程机器上**打开网址。解除绑定后所有工具立即失效。完整工具表见根 README。
 
+### 本机桌面
+
+打开**本地 Shell** 后，后端支持时点击工具栏「打开本机桌面」。本机桌面默认**只观看**；点击「控制本机桌面」接管鼠标键盘，点击退出按钮或按 `Esc` 释放。Electron 桌面端进入控制模式时会自动最小化自身窗口，避免采集到预览窗口自身；按 `Esc` 恢复。
+
+本机桌面面板与 RDP 一样提供内置 AI 对话和「添加到 AI 对话」，控制通道按桌面 GUI 会话注册。连接失败不会自动重连：按需修复权限后手动点击「重新连接」。本机桌面不会出现在连接编辑器或保存的连接树中。
+
 ### 管理连接
 
 所有连接管理复用与桌面版 / CLI 相同的后端和存储：
@@ -177,7 +188,7 @@ code --install-extension aicmd.vsix
 
 1. 选中的终端文本（没有选中时取最近 200 行输出）作为 `@Terminal` 上下文插入输入框，**不会自动发送**。
 2. 当前终端被独占绑定到这次对话，VSCode 状态栏出现终端指示器，点击即可解除绑定。
-3. 当前终端的通道信息以 `[channel]`（会话 / 连接 / 机器）、`[bridge]`（一次性桥接命令）、`[tools]`、`[valid]` 形式随引用一起带入对话。**不会写用户级 MCP 配置**，插件禁用或解除绑定后不会留下任何注入。
+3. 当前终端的通道信息以 `[channel]`（会话 / 连接 / 机器）、`[mcp]`（随引用携带的临时 stdio MCP 入口）、`[bridge]`（一次性桥接命令）、`[tools]`、`[valid]` 形式随引用一起带入对话。**不会写、也不会修改任何 MCP 配置**；服务重启或端口变化后重新添加到对话即可，插件禁用或解除绑定后不留下任何注入。
 4. AI 获得 AICmd 工具。现在可以直接问“查看这台机器的 nginx 配置”，AI 会先确认机器，再读取屏幕、执行命令并汇总结果。
 
 **工具选择**：优先使用宿主已注册的工具——原生 VSCode 为 `aicmd_sessionInfo`、`aicmd_sessionRead`、`aicmd_sessionExec`、`aicmd_sessionOutput`、`aicmd_sessionInterrupt`、`aicmd_sessionDetach`（输入框可用 `#aicmdExec` 引用）；其它编辑器为 `session_info`、`session_read`、`session_exec`、`session_output`、`session_interrupt`、`session_detach`。输出过长时分段读取，不需要重跑命令。
@@ -198,15 +209,18 @@ node "<扩展目录>/dist/mcp.js" --call rdp_screenshot '{}'
 
 工具名在内部会归一化（`rdp_screenshot` → `screenshot`），两种写法都可用。桥接只把截图路径打印为文本，MCP 客户端会收到 image content。RDP 面板内置 AI 对话中同样可以使用这些工具。
 
+**Android 手机**：在 ADB 面板上右键选择「添加到 AI 对话」会绑定手机，引用列出 `adb_*` 工具（`adb_screenshot` / `adb_tap` / `adb_swipe` / `adb_input` / `adb_key` / `adb_shell` / `adb_wait`），例如 `node "<扩展目录>/dist/mcp.js" --call adb_tap '{"x":300,"y":600}'`。桌面专属工具与 Android 专属工具按绑定会话类型严格隔离，不会串用。
+
 - Trae：通过 `workbench.action.chat.icube.open` 把 terminalPayload 附加到 Cascade。
 - 原生 VSCode 1.105+：把已绑定终端作为以连接名命名的单个文件引用加入输入框，没有额外话述、不自动发送；旧版本退回工具引用或文本快照。
 - Cursor、Windsurf：`workbench.action.chat.open` 预填输入框，不会自动发送。
 - Cline、Continue、Roo Code：聚焦插件输入框并粘贴快照，不会自动发送。
+- Kiro、Qoder 等新分支：优先复用 `workbench.action.chat.open`；若宿主没有可探测的聊天命令，则把带工具信息的上下文写入剪贴板并提示手动粘贴。
 - 原生 VSCode 只有在上述 AI 对话插件处于激活状态时才显示菜单；插件后启动也会自动出现，无需重开终端。
 - 快照在点击菜单时抓取，再次点击即可刷新。
 - 通义灵码：在智能体模式下使用引用中的工具名或 `[bridge]` 命令；其 MCP 服务上限为 10 个，本插件只占一个临时入口、不写配置文件。
 
-**安全边界**：一次只绑定一个终端；命令写入用户可见的交互式 shell 并记入审计；危险命令会被拦截；工具本身不接收会话 / 连接 id，通道信息只随本次引用带入且解绑即失效。可以随时在终端按 Ctrl+C 中断，或点击状态栏终端指示器解除绑定。
+**安全边界**：一次只绑定一个终端；命令写入用户可见的交互式 shell 并记入审计；危险命令会被拦截；工具本身不接收会话 / 连接 id，通道信息只随本次引用带入且解绑即失效。可以随时在终端按 Ctrl+C 中断，或点击状态栏终端指示器解除绑定。**拦截名单不是全部保护**：执行 `rm` / 覆盖 / 格式化 / 改权限 / 删包 / 写数据库等不可逆操作前，AI 应先读取屏幕并在回复中说明具体影响；原生 VS Code 注册的工具还会弹出确认提示。
 
 ### 文件下载（sz / ZMODEM）
 
@@ -214,7 +228,7 @@ node "<扩展目录>/dist/mcp.js" --call rdp_screenshot '{}'
 
 ### 停止后端
 
-后端子进程按需启动，当所有 AICmd WebView 面板关闭（且没有编辑器面板打开）时**自动停止**；扩展停用时也会停止。若后端意外崩溃，所有面板关闭并显示错误通知；重新打开连接即可重启。
+后端子进程按需启动，所有 AICmd WebView 面板关闭后即停止（扩展停用时同样停止）。「添加到 AI 对话」的绑定始终随会话一起结束：关闭面板即解除绑定，之后的 MCP 调用会返回“未绑定”，直到用户重新添加会话。后端意外崩溃时所有面板关闭并弹出错误提示，重新打开连接即可重启。
 
 ## 设置
 

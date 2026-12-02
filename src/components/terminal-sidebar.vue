@@ -66,11 +66,11 @@
               @dblclick="$emit('connect', conn)"
               @contextmenu.prevent="showContextMenu($event, conn)"
             >
-              <i :class="conn.type === 'local' ? 'bi bi-terminal' : conn.type === 'rdp' ? 'bi bi-display' : 'bi bi-hdd-network'" style="color: var(--accent);"></i>
+              <i :class="conn.type === 'adb' ? 'bi bi-phone' : conn.type === 'local' ? 'bi bi-terminal' : conn.type === 'local-desktop' ? 'bi bi-pc-display' : conn.type === 'rdp' ? 'bi bi-display' : 'bi bi-hdd-network'" style="color: var(--accent);"></i>
               <div class="flex-grow-1 overflow-hidden">
                 <div class="text-truncate" style="font-size: 13px;">{{ conn.name }}</div>
                 <div class="text-truncate" style="font-size: 11px; color: var(--text-secondary);">
-                  {{ conn.type === 'local' ? t('app.localShell') : `${conn.username || ''}${conn.username ? '@' : ''}${conn.host}${conn.port ? ':' + conn.port : ''}` }}
+                  {{ conn.type === 'adb' ? (conn.options?.adb?.device || t('connection.typeAdb')) : conn.type === 'local' ? t('app.localShell') : conn.type === 'local-desktop' ? t('connection.typeLocalDesktop') : `${conn.username || ''}${conn.username ? '@' : ''}${conn.host}${conn.port ? ':' + conn.port : ''}` }}
                 </div>
                 <div v-if="conn.tags?.length" class="tag-row">
                   <span v-for="tag in conn.tags" :key="tag" class="tag-chip">#{{ tag }}</span>
@@ -166,9 +166,11 @@ function toggleGroupMode() {
 }
 
 const filteredConnections = computed(() => {
+  // 本机桌面不是连接：只从本地 Shell 工具栏打开，历史保存项不再占连接列表
+  const candidates = props.connections.filter(c => c.type !== 'local-desktop');
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return props.connections;
-  return props.connections.filter(c =>
+  if (!q) return candidates;
+  return candidates.filter(c =>
     [c.name, c.host, c.username, c.group, ...(c.tags || [])]
       .some(value => !!value && String(value).toLowerCase().includes(q))
   );

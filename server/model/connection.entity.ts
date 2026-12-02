@@ -57,8 +57,8 @@ export class ConnectionEntity {
   /** 侧栏标签，用于搜索与分类 */
   tags?: string[];
 
-  /** 连接类型：ssh / local（本地 shell）/ rdp（Windows 远程桌面） */
-  type: 'ssh' | 'local' | 'rdp' = 'ssh';
+  /** 连接类型：ssh / local（本地 shell）/ rdp（Windows 远程桌面）/ local-desktop / adb（Android 设备） */
+  type: 'ssh' | 'local' | 'rdp' | 'local-desktop' | 'adb' = 'ssh';
 
   /**
    * 目标平台提示（用于 Windows/macOS 远程主机的正确处理）。

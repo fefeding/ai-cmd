@@ -53,6 +53,16 @@ async function resolveConnection(): Promise<any> {
       terminal: {} as any,
     };
   }
+  if (connectionId === '__local_desktop__') {
+    return {
+      id: '__local_desktop__',
+      name: nameParam || '本机桌面',
+      type: 'local-desktop',
+      host: '',
+      username: '',
+      terminal: {} as any,
+    };
+  }
 
   // 优先用后端连接配置（含 RDP 的 host/port/凭据/options），避免仅凭 id 猜测类型
   try {
@@ -66,7 +76,7 @@ async function resolveConnection(): Promise<any> {
   return {
     id: connectionId,
     name: nameParam || connectionId,
-    type: typeParam === 'rdp' ? 'rdp' : 'ssh',
+    type: typeParam === 'rdp' ? 'rdp' : typeParam === 'local-desktop' ? 'local-desktop' : typeParam === 'adb' ? 'adb' : 'ssh',
     host: '',
     username: '',
     terminal: {} as any,

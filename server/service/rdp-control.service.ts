@@ -13,7 +13,7 @@
  *   后端 -> 前端：{ type: 'rdp-control-cancel' }
  */
 
-import { normalizeRdpMethod, supportedMethodsText } from '../rdp-tools';
+import { guiMethodAllowed, normalizeRdpMethod, supportedMethodsText } from '../rdp-tools';
 import type { RdpMethod } from '../rdp-tools';
 
 function sleep(ms: number): Promise<void> {
@@ -70,6 +70,8 @@ export interface RdpControlClient {
   name?: string;
   host?: string;
   username?: string;
+  /** 前端注册时声明的会话类型：'adb' 为 Android 设备，其余为桌面 GUI */
+  kind?: string;
   registeredAt: number;
 }
 
@@ -136,6 +138,7 @@ export class RdpControlService {
       name: info?.name != null ? String(info.name) : prev?.name,
       host: info?.host != null ? String(info.host) : prev?.host,
       username: info?.username != null ? String(info.username) : prev?.username,
+      kind: info?.kind != null ? String(info.kind) : prev?.kind,
       registeredAt: Date.now(),
     };
     this.clients.set(sessionId, client);
@@ -441,6 +444,11 @@ export class RdpControlService {
       if (!method) throw new Error(`rdp_batch step ${i + 1}: unknown tool ${String(step.tool ?? step.method)}`);
       if (method === 'batch' || method === 'wait_for') {
         throw new Error(`rdp_batch step ${i + 1}: ${method} cannot be nested in a batch`);
+      }
+      // batch 子步骤同样受会话类型约束：桌面 batch 里不能夹带 adb_shell，Android batch 里不能夹带 rdp_clipboard
+      const sessionKind = this.clients.get(sessionId)?.kind === 'adb' ? 'adb' : 'rdp';
+      if (!guiMethodAllowed(sessionKind, method)) {
+        throw new Error(`rdp_batch step ${i + 1}: ${method} is not available on ${sessionKind === 'adb' ? 'Android' : 'desktop'} sessions`);
       }
       const stepBudget = budget.slice(STEP_TIMEOUT_MS);
       try {

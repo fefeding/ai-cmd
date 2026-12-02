@@ -82,6 +82,17 @@
       <i class="bi bi-chat-square-text"></i>
     </button>
 
+    <!-- 本机桌面：仅本地 Shell 且后端开启本机桌面时显示 -->
+    <button
+      v-if="localDesktopSupported && props.connection?.type === 'local' && status === 'connected'"
+      class="ai-toggle-btn"
+      :style="showAIChat ? { right: (aiChatWidth + 212) + 'px' } : { right: '212px' }"
+      @click="emit('open-local-desktop')"
+      :title="t('app.localDesktop')"
+    >
+      <i class="bi bi-pc-display"></i>
+    </button>
+
     <!-- 终端搜索条 -->
     <div v-if="showSearch" class="terminal-search-bar">
       <i class="bi bi-search"></i>
@@ -191,6 +202,7 @@ import {
   initChatContextBridge,
   attachTerminalToChat,
 } from '@/utils/vscode-mcp';
+import { probeLocalDesktopSupport } from '@/utils/local-desktop-transport';
 
 const { t } = useI18n();
 
@@ -204,6 +216,7 @@ const emit = defineEmits<{
   (e: 'status-change', status: 'connecting' | 'connected' | 'disconnected' | 'error' | 'reconnecting', sessionId?: string): void;
   (e: 'zmodem-detected', detection: any): void;
   (e: 'open-ai-settings'): void;
+  (e: 'open-local-desktop'): void;
 }>();
 
 const terminalWrapper = ref<HTMLElement>();
@@ -304,6 +317,8 @@ let offVscodeTheme: (() => void) | null = null; // VSCode 主题变化订阅
 // 是否支持「添加到 AI 对话」：由扩展宿主按编辑器 / 已激活 AI 插件动态下发
 const chatSupported = ref(isChatContextAvailable());
 let offChatAvailability: (() => void) | null = null;
+// 本机桌面从本地 Shell 进入：能力探测通过才显示按钮
+const localDesktopSupported = ref(false);
 let fileUploadResultCallback: ((msg: WSMessage) => void) | null = null;
 
 /**
@@ -1167,6 +1182,12 @@ onMounted(() => {
 
   // 建立 WebSocket 连接
   connectWebSocket();
+
+  if (props.connection?.type === 'local') {
+    void probeLocalDesktopSupport().then((supported) => {
+      localDesktopSupported.value = supported;
+    });
+  }
 });
 
 onBeforeUnmount(() => {

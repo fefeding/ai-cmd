@@ -24,18 +24,6 @@
           <button class="btn-ai-action" @click="toggleHistoryPanel" :title="t('ai.history')" :class="{ active: showHistoryPanel }">
             <i class="bi bi-clock-history"></i>
           </button>
-          <span v-if="sessionTokens > 0" class="ai-session-tokens" :title="t('ai.sessionTokens')">
-            <i class="bi bi-cpu"></i>
-            <span>{{ formatTokens(sessionTokens) }}</span>
-          </span>
-          <span v-if="isAgentRunning" class="ai-run-status" :class="{ long: isRunningLong }">
-            <span class="ai-run-dot"></span>
-            <span class="ai-run-text">{{ t('ai.generating') }}</span>
-            <span class="ai-run-time">{{ elapsedText }}</span>
-          </span>
-          <button v-if="isAgentRunning" class="btn-ai-action btn-stop" @click="handleStop" :title="t('ai.stopAgent')">
-            <i class="bi bi-stop-circle"></i>
-          </button>
           <button class="btn-ai-action" @click="handleClear" :title="t('ai.clearHistory')">
             <i class="bi bi-trash"></i>
           </button>
@@ -222,22 +210,31 @@
       <button class="btn-skill-toggle" @click="toggleSkillsPanel" :title="t('ai.skills')" :class="{ active: showSkillsPanel }">
         <i class="bi bi-lightning-charge"></i>
       </button>
-      <textarea
-        ref="inputRef"
-        v-model="inputText"
-        :placeholder="t('ai.inputPlaceholder')"
-        @keydown.enter.exact.prevent="handleSend"
-        @keydown.shift.enter="handleNewLine"
-        @input="handleInput"
-        rows="1"
-        :disabled="isAgentRunning"
-      ></textarea>
+      <div class="ai-chat-compose">
+        <span v-if="isAgentRunning" class="ai-run-status" :class="{ long: isRunningLong }">
+          <span class="ai-run-dot"></span>
+          <span class="ai-run-text">{{ t('ai.generating') }}</span>
+          <span class="ai-run-time">{{ elapsedText }}</span>
+        </span>
+        <textarea
+          ref="inputRef"
+          v-model="inputText"
+          :placeholder="isAgentRunning ? t('ai.runningLong') : t('ai.inputPlaceholder')"
+          @keydown.enter.exact.prevent="handleSend"
+          @keydown.shift.enter="handleNewLine"
+          @input="handleInput"
+          rows="1"
+          :readonly="isAgentRunning"
+        ></textarea>
+      </div>
       <button 
         class="btn-send" 
+        :class="{ 'is-stop': isAgentRunning }"
         @click="handleSend"
-        :disabled="!inputText.trim() || isAgentRunning"
+        :disabled="!isAgentRunning && !inputText.trim()"
+        :title="isAgentRunning ? t('ai.stopAgent') : undefined"
       >
-        <i class="bi bi-send-fill"></i>
+        <i :class="isAgentRunning ? 'bi bi-stop-fill' : 'bi bi-send-fill'"></i>
       </button>
     </div>
 
@@ -559,8 +556,13 @@ function handleInput() {
 
 // 发送消息
 function handleSend() {
+  // 生成中时发送按钮兼作停止按钮（Enter 同样生效）
+  if (isAgentRunning.value) {
+    handleStop();
+    return;
+  }
   const text = inputText.value.trim();
-  if (!text || isAgentRunning.value) return;
+  if (!text) return;
 
   // 检查斜杠命令（带后续文本的情况：/skill-id 补充说明）
   let actualMessage = text;
@@ -644,6 +646,18 @@ function retryMessage(index: number) {
 }
 
 function handleStop() {
+  if (!isAgentRunning.value) return;
+  // 服务端 abort 后不保证有明确的终止事件，立即复位运行状态，避免按钮卡在停止态；
+  // 保留 currentAssistantIdx，若还有尾帧事件仍更新同一条消息。
+  isAgentRunning.value = false;
+  stopElapsedTimer();
+  const msg = messages.value[currentAssistantIdx];
+  if (msg) {
+    msg.isRunning = false;
+    msg.agentSteps = (msg.agentSteps || []).filter(s => s.type !== 'thinking');
+    msg.durationMs = agentStartTime.value ? Date.now() - agentStartTime.value : undefined;
+    saveDisplayHistory();
+  }
   emit('ws-send', {
     type: 'ai-agent-stop',
     data: { aiSessionId: props.sessionId },
@@ -1020,9 +1034,6 @@ function formatTokens(tokens: number): string {
   return `${(tokens / 1000000).toFixed(1)}M`;
 }
 
-/** 当前会话 token 累计（全部消息 tokens 之和，含加载的历史） */
-const sessionTokens = computed(() => messages.value.reduce((sum, m) => sum + (m.tokens || 0), 0));
-
 /** 连续工具调用合并为一组，避免一条操作占一整行 */
 function stepBlocks(msg: ChatMessage): StepBlock[] {
   const blocks: StepBlock[] = [];
@@ -1315,9 +1326,6 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   background: rgb(var(--overlay-rgb) / 10%);
   color: var(--text-primary);
 }
-.btn-ai-action.btn-stop { color: var(--danger); }
-.btn-ai-action.btn-stop:hover { color: var(--danger); background: rgb(var(--danger-rgb) / 10%); }
-
 .ai-chat-messages {
   flex: 1;
   overflow-y: auto;
@@ -1602,25 +1610,7 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   40% { transform: scale(1); }
 }
 
-/* 会话级 token 累计徽标 */
-.ai-session-tokens {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 11px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: rgb(var(--overlay-rgb) / 8%);
-  font-variant-numeric: tabular-nums;
-  user-select: none;
-}
-.ai-session-tokens i {
-  font-size: 11px;
-  opacity: 0.8;
-}
-
-/* 头部生成状态 */
+/* 输入区生成状态 */
 .ai-run-status {
   display: inline-flex;
   align-items: center;
@@ -1751,7 +1741,22 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   font-family: inherit;
 }
 .ai-chat-input textarea:focus { border-color: var(--accent); }
-.ai-chat-input textarea:disabled { opacity: 0.6; }
+.ai-chat-input textarea:read-only { opacity: 0.6; cursor: default; }
+
+.ai-chat-compose {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-chat-compose textarea {
+  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+}
+.ai-chat-compose .ai-run-status { align-self: flex-start; }
 
 .btn-send {
   width: 40px;
@@ -1769,6 +1774,8 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   flex-shrink: 0;
 }
 .btn-send:hover:not(:disabled) { background: var(--accent-hover); }
+.btn-send.is-stop { background: var(--danger); color: #fff; }
+.btn-send.is-stop:hover:not(:disabled) { background: var(--danger); filter: brightness(1.1); }
 .btn-send:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Skills 按钮 */

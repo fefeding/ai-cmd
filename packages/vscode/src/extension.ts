@@ -37,6 +37,45 @@ const lastConnectionClick = new Map<string, number>();
 const panelFullscreen = new Map<vscode.WebviewPanel, boolean>();
 let vscodeFullscreenActive = false;
 
+/**
+ * 面板关闭 / 解绑后决定是否停止后端。
+ * 绑定随会话关闭自动失效（后端 status() 发现会话不存活即解绑），所以面板全关后
+ * 不存在“仍有会话绑定”的状态，直接停服务以节省资源。
+ */
+function maybeStopBackend(): void {
+  if (panels.size > 0) return;
+  toolBridge?.reset();
+  launcher.stop();
+}
+
+// 本机桌面服务由扩展宿主直接加载（运行时目录里保留 dist/server），不经子进程。
+function getLocalDesktopService(): any {
+  try {
+    const serviceRel = path.join('dist', 'server', 'service', 'local-desktop.service.js');
+    const candidates = [
+      extContext ? path.join(resolveProjectRoot(extContext.extensionPath), serviceRel) : '',
+      extContext ? path.join(extContext.extensionPath, 'runtime', serviceRel) : '',
+      path.join(__dirname, '..', '..', '..', serviceRel),
+    ];
+    for (const p of candidates) {
+      if (!p || !fs.existsSync(p)) continue;
+      try { return require(p).localDesktopService; } catch { /* try next */ }
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+const desktopFrameUnsubs = new Map<vscode.WebviewPanel, () => void>();
+
+// RDP 截图/录屏从 iframe 分片送来的 base64，收齐后落盘。key 为 iframe 发的 reqId。
+const saveFileAssemblies = new Map<number, {
+  chunks: string[];
+  received: number;
+  name: string;
+  mime: string;
+  /** 桥接中断时清理未完成组装的定时器；组装完成后立即清除 */
+  timer: NodeJS.Timeout;
+}>();
+
 /** 汇总各面板的全屏期望，必要时切换 VSCode 窗口全屏。 */
 function syncFullscreen(): void {
   const shouldBeFullscreen = Array.from(panelFullscreen.values()).some(Boolean);
@@ -184,7 +223,10 @@ export function activate(context: vscode.ExtensionContext): void {
     context.subscriptions.push(vscode.commands.registerCommand(id, handler));
 
   register('aicmd.copyMcpConfig', () => toolBridge?.copyConfig(context.extensionPath));
-  register('aicmd.detachMcp', () => toolBridge?.unbind());
+  register('aicmd.detachMcp', async () => {
+    await toolBridge?.unbind();
+    maybeStopBackend();
+  });
 
   register(
     'aicmd.openTerminal',
@@ -262,8 +304,8 @@ export function activate(context: vscode.ExtensionContext): void {
           }
         );
         treeProvider.refresh();
-        // 没有打开任何面板时，删除完成即关闭服务，避免后台常驻
-        if (panels.size === 0) launcher.stop();
+        // 没有面板且没有 AI 对话绑定时关闭服务（绑定存在时按设置保持常驻）
+        maybeStopBackend();
       } catch (e: any) {
         vscode.window.showErrorMessage(
           t('删除失败：', 'Failed to delete: ') + (e?.message || String(e))
@@ -528,7 +570,7 @@ async function runSelection(startPort: number): Promise<void> {
 async function pickRemoteConnection(startPort: number): Promise<string | undefined> {
   await launcher.ensureStarted(startPort);
   const connections = await launcher.getConnections();
-  const candidates = connections.filter((c) => c.type !== 'rdp');
+  const candidates = connections.filter((c) => c.type !== 'rdp' && c.type !== 'local-desktop');
   if (!candidates.length) {
     vscode.window.showInformationMessage(
       t('没有可用的 SSH / 本地连接。', 'No SSH / local connections available.')
@@ -549,10 +591,10 @@ async function pickRemoteConnection(startPort: number): Promise<string | undefin
 async function assertNotRdp(connectionId: string): Promise<boolean> {
   const connections = await launcher.getConnections();
   const conn = connections.find((c) => String(c.id) === connectionId);
-  if (conn?.type === 'rdp') {
+  if (conn?.type === 'rdp' || conn?.type === 'adb') {
     vscode.window.showWarningMessage(
-      t('RDP 连接不支持远程文件系统，请改用 SSH / 本地连接。',
-        'RDP connections do not support the remote file system. Use SSH / local connections.')
+      t('图形界面连接不支持远程文件系统，请改用 SSH / 本地连接。',
+        'GUI connections do not support the remote file system. Use SSH / local connections.')
     );
     return false;
   }
@@ -847,6 +889,113 @@ function showPanel(
   return panel;
 }
 
+/** 本机桌面消息桥：iframe ↔ 扩展宿主 ↔ 共享桌面服务 */
+async function handleLocalDesktopMessage(panel: vscode.WebviewPanel, msg: any): Promise<void> {
+  const reply = (type: string, payload: Record<string, unknown> = {}) => {
+    panel.webview.postMessage({ type, ...payload });
+  };
+  const svc = getLocalDesktopService();
+  if (!svc) {
+    reply('aicmd-desktop-error', { message: '本机桌面模块不可用，请确认运行时已准备 dist/server' });
+    return;
+  }
+  try {
+    switch (msg.type) {
+      case 'aicmd-desktop-capabilities':
+        reply('aicmd-desktop-capabilities-response', await svc.capabilities());
+        break;
+      case 'aicmd-desktop-request-permissions':
+        reply('aicmd-desktop-permissions-response', await svc.requestPermissions());
+        break;
+      case 'aicmd-desktop-start': {
+        // 先订阅再启动：若另一个面板恰在此刻 stop，subscriberCount 已包含本面板，不会误停采集
+        desktopFrameUnsubs.get(panel)?.();
+        desktopFrameUnsubs.set(panel, svc.subscribe((frame: any) => {
+          if (panel.webview) panel.webview.postMessage({ type: 'aicmd-desktop-frame', ...frame });
+        }));
+        const cap = await svc.startCapture(Number(msg.fps) || 10);
+        reply('aicmd-desktop-started', cap);
+        break;
+      }
+      case 'aicmd-desktop-stop':
+        desktopFrameUnsubs.get(panel)?.();
+        desktopFrameUnsubs.delete(panel);
+        if (!svc.subscriberCount) svc.stopCapture();
+        reply('aicmd-desktop-stopped');
+        break;
+      case 'aicmd-desktop-input':
+        await svc.applyInput(msg.input);
+        break;
+      case 'aicmd-desktop-screenshot': {
+        const frame = await svc.captureFrame();
+        reply('aicmd-desktop-screenshot', { data: frame?.data, width: frame?.width, height: frame?.height });
+        break;
+      }
+      default:
+        reply('aicmd-desktop-error', { message: `未知本机桌面消息：${String(msg.type)}` });
+    }
+  } catch (err: any) {
+    reply('aicmd-desktop-error', { message: err?.message || String(err) });
+  }
+}
+
+/** 接收 iframe 分片送来的截图/录屏，收齐后由用户选择路径并落盘 */
+async function handleSaveFileChunk(panel: vscode.WebviewPanel, msg: any): Promise<void> {
+  const reqId = Number(msg.reqId);
+  const chunkCount = Number(msg.chunkCount) || 1;
+  const chunkIndex = Number(msg.chunkIndex) || 0;
+  const name = typeof msg.name === 'string' && msg.name ? msg.name : 'aicmd-capture.bin';
+  const data = typeof msg.data === 'string' ? msg.data : '';
+  const reply = (ok: boolean, extra: Record<string, unknown> = {}) => {
+    panel.webview.postMessage({ __aicmd_save: true, type: 'aicmd-save-file-response', reqId, ok, ...extra });
+  };
+  if (!Number.isFinite(reqId) || !data || chunkIndex < 0 || chunkIndex >= chunkCount) {
+    reply(false, { error: 'invalid save chunk' });
+    return;
+  }
+  let assembly = saveFileAssemblies.get(reqId);
+  if (!assembly) {
+    // 桥接中断时不要永久留存大块 base64；组装完成后立即清掉定时器
+    const timer = setTimeout(() => saveFileAssemblies.delete(reqId), 120_000);
+    assembly = { chunks: new Array<string>(chunkCount), received: 0, name, mime: String(msg.mime || ''), timer };
+    saveFileAssemblies.set(reqId, assembly);
+  }
+  if (assembly.chunks[chunkIndex]) {
+    reply(false, { error: 'duplicate save chunk' });
+    return;
+  }
+  assembly.chunks[chunkIndex] = data;
+  assembly.received++;
+  if (assembly.received < chunkCount) return;
+  clearTimeout(assembly.timer);
+  saveFileAssemblies.delete(reqId);
+
+  try {
+    const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+    const filters: Record<string, string[]> = ext === 'png'
+      ? { 'PNG 图片': ['png'] }
+      : ext === 'mp4'
+        ? { 'MP4 视频': ['mp4'] }
+        : { 'WebM 视频': ['webm'] };
+    const folders = vscode.workspace.workspaceFolders;
+    const defaultUri = folders?.length ? vscode.Uri.joinPath(folders[0].uri, name) : undefined;
+    const target = await vscode.window.showSaveDialog({
+      defaultUri,
+      filters,
+      saveLabel: t('保存文件', 'Save file'),
+    });
+    if (!target) {
+      reply(true, { cancelled: true });
+      return;
+    }
+    const bytes = Buffer.from(assembly.chunks.join(''), 'base64');
+    await vscode.workspace.fs.writeFile(target, bytes);
+    reply(true, { path: target.fsPath });
+  } catch (err: any) {
+    reply(false, { error: err?.message || String(err) });
+  }
+}
+
 /** 为一个已存在的 WebView 面板绑定 html、消息桥与生命周期（创建 / 恢复复用）。 */
 function wirePanel(
   panel: vscode.WebviewPanel,
@@ -875,6 +1024,12 @@ function wirePanel(
   // 刷新树并关闭编辑面板
   panel.webview.onDidReceiveMessage(async (msg: any) => {
     if (!msg) return;
+    // 本地 Shell 工具栏「打开本机桌面」：本机桌面不是连接，直接开独立面板
+    if (msg.type === 'aicmd-open-local-desktop') {
+      const port = vscode.workspace.getConfiguration('aicmd').get<number>('startPort') || 9802;
+      void openTerminal(extContext!, port, '__local_desktop__', t('本机桌面', 'Local Desktop'), 'local-desktop');
+      return;
+    }
     // 终端 iframe 上报它实际连接到的会话 id，供 runSelection 精确写入
     if (msg.type === 'aicmd-session-active') {
       const sid = typeof msg.sessionId === 'string' ? msg.sessionId : '';
@@ -902,7 +1057,10 @@ function wirePanel(
               .map(([key, value]) => `${key}=${quote(value)}`)
               .join(' ') + ' '
           : '';
-        const isRdp = channel?.kind === 'rdp' || channel?.type === 'rdp';
+        // 本机桌面（local-desktop）与 ADB 同样注册在 rdp-control 通道上，按 GUI 会话处理。
+        // kind 只有 terminal | rdp 两种，Android / 本机桌面由 type 区分。
+        const isRdp = channel?.kind === 'rdp'
+          || channel?.type === 'rdp' || channel?.type === 'local-desktop' || channel?.type === 'adb';
         // RDP 首屏截图：扩展宿主落盘后只把路径写进对话上下文，不把 base64 灌进输入框。
         // 与后端共用 tmpdir/aicmd-rdp-shots（0700 目录 + 0600 文件）：桌面画面可能含敏感信息。
         let screenshotPath: string | undefined;
@@ -927,25 +1085,38 @@ function wirePanel(
         const bridgeCall = channel
           ? `${envPrefix}${quote(channel.bridge.command)} ${channel.bridge.args.map(quote).join(' ')} --call ${sampleTool} ${quote(sampleArgs)}`
           : '';
+        // 随引用携带的临时 stdio MCP 入口：宿主需要时可据此临时起一个 MCP server，
+        // 不写入任何全局/工作区 MCP 配置，服务重启或端口变化后重新添加引用即可。
+        const mcpLink = channel
+          ? JSON.stringify({
+              type: 'stdio',
+              command: channel.bridge.command,
+              args: channel.bridge.args,
+              ...(channel.bridge.env && Object.keys(channel.bridge.env).length
+                ? { env: channel.bridge.env }
+                : {}),
+            })
+          : '';
         const channelInfo = channel
           ? [
               `[channel] session=${channel.sessionId} name=${channel.sessionName} type=${channel.type} conn=${channel.connectionId}${channel.host ? ` target=${channel.username ? channel.username + '@' : ''}${channel.host}` : ''}`,
+              `[mcp] ${mcpLink}`,
               `[bridge] ${bridgeCall}`,
               `[tools] ${channel.bridge.tools.join(' ')}`,
               isChinese
-                ? '[valid] 仅在当前终端绑定期间有效；解除绑定后自动失效，不写入任何 MCP 配置文件。'
-                : '[valid] Only valid while this terminal is attached; detached sessions are rejected. No MCP config file is written.',
+                ? '[valid] 仅在当前终端绑定期间有效；解除绑定后自动失效。[mcp] 是随引用带入的临时 stdio MCP 入口，[bridge] 是一次性命令；两者都不写入或修改任何 MCP 配置文件。服务重启 / 端口变化后重新添加到对话即可。'
+                : '[valid] Only valid while this terminal is attached; detached sessions are rejected. [mcp] is a temporary stdio MCP entry and [bridge] a one-shot command carried by this reference; neither writes or modifies any MCP config file. After the service restarts or its port changes, just attach the terminal to the chat again.',
             ].join('\n')
           : undefined;
         const toolHint = channel
           ? isRdp
             ? t(
-                '[AICmd] 已绑定远程桌面，通道信息见下方 [channel]/[bridge]/[tools]。优先使用 rdp_screenshot / rdp_click / rdp_key / rdp_clipboard 操作桌面；网址用 rdp_open_url，长文本用 rdp_paste，多步操作用 rdp_batch，等待页面用 rdp_wait_for（真实 GUI 操作，会记入审计日志）。若当前 Agent 工具列表里没有，直接用 [bridge] 的一次性命令。不要改 MCP 配置，也不要手写 HTTP 请求。',
-                '[AICmd] Remote desktop bound; see [channel]/[bridge]/[tools] below. Prefer rdp_screenshot / rdp_click / rdp_key / rdp_clipboard for GUI actions; use rdp_open_url for URLs, rdp_paste for long text, rdp_batch for multi-step flows and rdp_wait_for instead of fixed sleeps (all audited). If none are exposed to this agent, use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
+                '[AICmd] 已绑定远程桌面，通道信息见下方 [channel]/[mcp]/[bridge]/[tools]。优先使用 rdp_screenshot / rdp_click / rdp_key / rdp_clipboard 操作桌面；网址用 rdp_open_url，长文本用 rdp_paste，多步操作用 rdp_batch，等待页面用 rdp_wait_for（真实 GUI 操作，会记入审计日志）。若当前 Agent 工具列表里没有，用 [mcp] 临时连接工具或 [bridge] 的一次性命令。不要改 MCP 配置，也不要手写 HTTP 请求。',
+                '[AICmd] Remote desktop bound; see [channel]/[mcp]/[bridge]/[tools] below. Prefer rdp_screenshot / rdp_click / rdp_key / rdp_clipboard for GUI actions; use rdp_open_url for URLs, rdp_paste for long text, rdp_batch for multi-step flows and rdp_wait_for instead of fixed sleeps (all audited). If none are exposed to this agent, connect through the temporary [mcp] entry or use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
               )
             : t(
-                '[AICmd] 已绑定该终端，通道信息见下方 [channel]/[bridge]/[tools]。优先使用宿主已注册的工具（aicmd_session* 或 session_*）；若当前 Agent 工具列表里没有，直接用 [bridge] 的一次命令操作该通道，不要改 MCP 配置、也不要手写 HTTP 请求。',
-                '[AICmd] Terminal bound; see [channel]/[bridge]/[tools] below. Prefer registered tools (aicmd_session* or session_*); if none are exposed to this agent, use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests.'
+                '[AICmd] 已绑定该终端，通道信息见下方 [channel]/[mcp]/[bridge]/[tools]。优先使用宿主已注册的工具（aicmd_session* 或 session_*）；若当前 Agent 工具列表里没有，用 [mcp] 临时连接工具或 [bridge] 的一次命令操作该通道，不要改 MCP 配置、也不要手写 HTTP 请求。执行 rm / 覆盖 / 格式化 / 改权限 / 删包 / 写数据库等破坏性操作前，先用 session_read 查看当前屏幕，并在回复中说明具体影响。',
+                '[AICmd] Terminal bound; see [channel]/[mcp]/[bridge]/[tools] below. Prefer registered tools (aicmd_session* or session_*); if none are exposed to this agent, connect through the temporary [mcp] entry or use the [bridge] one-shot command. Do not edit MCP configs or hand-write HTTP requests. Before destructive actions (rm, overwrite, format, chmod, package removal, database writes), inspect with session_read and explain the concrete impact in your reply first.'
               )
           : result.registration === 'clipboard'
             ? isRdp
@@ -1042,6 +1213,16 @@ function wirePanel(
       syncFullscreen();
       return;
     }
+    // RDP 截图 / 录屏保存：iframe → 扩展宿主，分片收齐后弹保存对话框
+    if (msg.type === 'aicmd-save-file' && msg.__aicmd_save) {
+      void handleSaveFileChunk(panel, msg);
+      return;
+    }
+    // 本机桌面：扩展宿主有完整 Node 环境，直接驱动共享服务
+    if (String(msg.type || '').startsWith('aicmd-desktop-')) {
+      void handleLocalDesktopMessage(panel, msg);
+      return;
+    }
   });
 
   panel.onDidDispose(
@@ -1052,15 +1233,14 @@ function wirePanel(
       panelSessionId.delete(panel);
       // 面板关闭时撤销它的全屏期望；若已无其它面板请求全屏则退出窗口全屏
       panelFullscreen.delete(panel);
+      desktopFrameUnsubs.get(panel)?.();
+      desktopFrameUnsubs.delete(panel);
       syncFullscreen();
       if (panel === editPanel) editPanel = undefined;
       if (activePanel === panel) activePanel = undefined;
       statusBar?.refresh();
-      // 仅当所有面板都关闭时才关闭后端服务，并解除 AI 对话绑定
-      if (panels.size === 0) {
-        toolBridge?.reset();
-        launcher.stop();
-      }
+      // 所有面板关闭后：仍有 AI 对话绑定则保持后端，否则关闭以节省资源。
+      maybeStopBackend();
     },
     undefined,
     extContext?.subscriptions
@@ -1103,6 +1283,8 @@ function buildRestoreErrorHtml(title: string, message: string): string {
 }
 
 function buildHtml(url: string, title: string): string {
+  let iframeOrigin = '*';
+  try { iframeOrigin = new URL(url).origin; } catch { /* 保留通配符兜底 */ }
   const csp = [
     `default-src 'none';`,
     `img-src data: https: blob:;`,
@@ -1131,10 +1313,11 @@ function buildHtml(url: string, title: string): string {
 </style>
 </head>
 <body>
-<iframe id="frame" allow="fullscreen"></iframe>
+<iframe id="frame" allow="fullscreen" allow-downloads></iframe>
 <script>
 (function () {
   var BASE = ${JSON.stringify(url)};
+  var IFRAME_ORIGIN = ${JSON.stringify(iframeOrigin)};
   var TITLE = ${JSON.stringify(title)};
   // 把面板身份写入持久化状态，窗口重载后由 WebviewPanelSerializer 取回并恢复
   try { vscode.setState({ src: BASE, base: TITLE, title: TITLE }); } catch (e) {}
@@ -1235,7 +1418,7 @@ function buildHtml(url: string, title: string): string {
     lastKey = key;
     document.documentElement.style.colorScheme = p.dark ? 'dark' : 'light';
     try {
-      if (frame && frame.contentWindow) frame.contentWindow.postMessage(p, '*');
+      if (frame && frame.contentWindow) frame.contentWindow.postMessage(p, IFRAME_ORIGIN);
     } catch (e) {}
   }
 
@@ -1247,6 +1430,8 @@ function buildHtml(url: string, title: string): string {
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d) return;
+    // 来自 iframe 的消息必须校验来源与目标源，避免 iframe 被导航后继续泄露桌面帧
+    if (frame && e.source === frame.contentWindow && IFRAME_ORIGIN !== '*' && e.origin !== IFRAME_ORIGIN) return;
     // 应用页面就绪后主动拉取一次主题（首帧推送可能早于页面注册监听）
     if (d.type === 'aicmd-vscode-theme-request') {
       push(true);
@@ -1282,7 +1467,7 @@ function buildHtml(url: string, title: string): string {
     }
     if (d.type === 'aicmd-chat-context-capability') {
       try {
-        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*');
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
       } catch (err) {}
       return;
     }
@@ -1294,8 +1479,29 @@ function buildHtml(url: string, title: string): string {
     // 剪贴板结果：扩展宿主回传后转发回 iframe
     if (d.__aicmd_clipboard && (d.type === 'aicmd-clipboard-read-response' || d.type === 'aicmd-clipboard-write-response')) {
       try {
-        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, '*');
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
       } catch (err) {}
+      return;
+    }
+    // RDP 截图/录屏保存：iframe → 扩展宿主
+    if (d.__aicmd_save && d.type === 'aicmd-save-file') {
+      vscode.postMessage(d);
+      return;
+    }
+    // 保存结果：扩展宿主 → iframe
+    if (d.__aicmd_save && d.type === 'aicmd-save-file-response') {
+      try {
+        if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN);
+      } catch (err) {}
+      return;
+    }
+    // 本机桌面：iframe ↔ 扩展宿主双向转发（按消息来源区分方向）
+    if (typeof d?.type === 'string' && d.type.indexOf('aicmd-desktop-') === 0) {
+      if (e.source === frame.contentWindow) {
+        vscode.postMessage(d);
+      } else {
+        try { if (frame && frame.contentWindow) frame.contentWindow.postMessage(d, IFRAME_ORIGIN); } catch (err) {}
+      }
       return;
     }
   });
