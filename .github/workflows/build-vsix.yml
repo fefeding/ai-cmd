@@ -324,13 +324,16 @@ jobs:
         env:
           VSCE_PAT: ${{ secrets.VSCODE_TOKEN }}
 
-  # Publish to the Open VSX Registry on `aicmd-v*` tags. OVSX_TOKEN may be stored as a
-  # repository secret OR a repository variable; the expression falls back to the variable when
-  # the secret is empty. NOTE: repository variables are NOT masked in logs, so prefer a secret.
+  # Publish to the Open VSX Registry with Trusted Publishing (OIDC).
+  # The trusted publisher must point to repo `fefeding/ai-cmd`, workflow `build-vsix.yml`.
+  # No long-lived OVSX_PAT/OVSX_TOKEN is used: --trusted-publishing forces the OIDC exchange.
   publish-ovsx:
     needs: build-vsix
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -361,6 +364,12 @@ jobs:
 
       - name: Publish to Open VSX
         working-directory: packages/vscode
-        run: ../../node_modules/.bin/ovsx publish aicmd.vsix -p "$OVSX_TOKEN"
-        env:
-          OVSX_TOKEN: ${{ secrets.OVSX_TOKEN || vars.OVSX_TOKEN }}
+        # 503/瞬时故障只重试有限次数；--skip-duplicate 让重跑失败 job 变成幂等操作。
+        run: |
+          for attempt in 1 2 3; do
+            if ../../node_modules/.bin/ovsx publish aicmd.vsix --trusted-publishing --skip-duplicate; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 20))
+          done
