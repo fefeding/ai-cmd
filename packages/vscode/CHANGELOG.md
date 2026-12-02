@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1.10
 
+- 修复「添加到 AI 对话」按钮在终端 / RDP / ADB / 本机桌面工具栏全部消失的问题：扩展壳移除对 iframe 的 `e.origin` 硬校验（不同 VSCode fork 中 iframe 实际 origin 与 URL origin 不一致，导致能力探测请求与回传消息被丢弃），同时保留按 `e.source` 判断消息方向。
 - 宿主兼容：对话能力探测改为“命令能力优先、宿主名辅助”，新增 Kiro / Qoder 兜底（没有可探测聊天命令时复制上下文并提示手动粘贴）；原生 VSCode 中 Cline / Continue / Roo Code 仍优先聚焦各自输入框。
 - MCP server 支持 2026-07-28 双时代协议：`server/discover` + 逐请求 `_meta` 版本校验（未知版本返回 -32022 与 supported 列表），旧版 `initialize` 握手保持可用。
 - 「添加到 AI 对话」的引用新增 `[mcp]`：随引用携带临时 stdio MCP 入口，与 `[bridge]` 一样不写、不改宿主 MCP 配置；服务重启 / 端口变化后重新添加引用即可，避免长期注册造成 MCP 污染。
