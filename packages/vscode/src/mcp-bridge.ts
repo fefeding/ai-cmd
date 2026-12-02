@@ -626,10 +626,12 @@ export class ChatContextBridge implements vscode.Disposable {
 
         case 'workbench-chat':
           if (context.nativeTools && vsCodeAtLeast(1, 105)) {
-            // 以连接名命名的上下文文件 = 对话里的引用 chip；输入框只留空白，不发送。
+            // 以连接名命名的上下文文件 = 对话里的引用 chip。
+            // query 必须带实际内容：部分 fork 对空 query（' '）不会真正打开对话框，
+            // 或打开后输入框是空的，用户会以为点击没反应。
             const reference = terminalReferenceFile(name, target, isRdp ? 'rdp' : 'terminal');
             await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: ' ',
+              query: text,
               isPartialQuery: true,
               attachFiles: [reference],
             });
@@ -651,23 +653,39 @@ export class ChatContextBridge implements vscode.Disposable {
           return true;
 
         case 'clipboard-focus':
-          if (!capability.focusCommand) return false;
+          if (!capability.focusCommand) {
+            // 聚焦命令探测不到也要打开对话框，不能让按钮点击后毫无反应。
+            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
+              query: text,
+              isPartialQuery: true,
+            });
+            return true;
+          }
           await vscode.env.clipboard.writeText(text);
           await vscode.commands.executeCommand(capability.focusCommand);
           await vscode.commands.executeCommand(COMMANDS.paste);
           return true;
 
         case 'clipboard':
-          // Kiro / Qoder 等新 fork 可能没有可探测的聊天命令；至少把带工具信息的
-          // 上下文放进剪贴板，由用户粘贴到自己的 AI 对话里。
-          await vscode.env.clipboard.writeText(text);
-          vscode.window.showInformationMessage(
-            t(
-              'AICmd 上下文已复制，请粘贴到 AI 对话框后再提问。',
-              'AICmd context copied. Paste it into your AI chat before asking.'
-            )
-          );
-          return true;
+          // 探测不到专用聊天命令时，也要先尝试打开通用 AI 对话框并带上上下文，
+          // 而不是只写剪贴板——用户点「添加到 AI 对话」就是期望对话框被打开。
+          try {
+            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
+              query: text,
+              isPartialQuery: true,
+            });
+            return true;
+          } catch {
+            // 宿主确实没有通用聊天命令，退化为写剪贴板并提示手动粘贴。
+            await vscode.env.clipboard.writeText(text);
+            vscode.window.showInformationMessage(
+              t(
+                'AICmd 上下文已复制，请粘贴到 AI 对话框后再提问。',
+                'AICmd context copied. Paste it into your AI chat before asking.'
+              )
+            );
+            return true;
+          }
 
         default:
           return false;
