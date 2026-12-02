@@ -35,63 +35,6 @@ export interface TerminalChatContext {
   nativeTools?: boolean;
 }
 
-/** 原生 VSCode 中代表「已绑定终端」的单个工具引用（package.json 中声明）。 */
-const NATIVE_TOOL_REFERENCE_ID = 'aicmd_sessionInfo';
-
-function vsCodeAtLeast(major: number, minor: number): boolean {
-  const [currentMajor, currentMinor] = vscode.version.split('.').map(Number);
-  return currentMajor > major || (currentMajor === major && currentMinor >= minor);
-}
-
-/** 用连接名生成一个上下文文件，作为原生 VSCode 对话中的引用 chip。 */
-function terminalReferenceFile(name: string, target: string, kind: 'terminal' | 'rdp' = 'terminal'): vscode.Uri {
-  const safeName = name.replace(/[^\p{L}\p{N}._@-]+/gu, '_').slice(0, 80) || 'AICmd';
-  const dir = path.join(os.tmpdir(), 'aicmd-chat');
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, safeName);
-  const lines = isChinese
-    ? [
-        `# AICmd 终端：${name}`,
-        target ? `- 目标：${target}` : '',
-        '- 状态：已绑定到当前对话，工具无需会话 id。',
-        '',
-        kind === 'rdp'
-          ? '操作方式：使用 rdp_* 工具操作远程桌面（真实 GUI 操作，会记入审计日志）。'
-          : '操作方式：使用对话中已启用的 AICmd 工具。',
-        ...(kind === 'rdp'
-          ? ['- rdp_screenshot：截图并保存到本地文件', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload：操作桌面']
-          : []),
-        '- 破坏性操作前先用 aicmd_sessionRead 查看屏幕，并在回复中说明具体影响；黑名单不是全部保护。',
-        '- aicmd_sessionInfo：查看终端信息',
-        '- aicmd_sessionRead：读取当前屏幕',
-        '- aicmd_sessionExec：在用户可见终端执行命令（带审计）',
-        '- aicmd_sessionOutput：读取被截断的剩余输出',
-        '- aicmd_sessionInterrupt：中断命令',
-        '- aicmd_sessionDetach：解除绑定',
-      ]
-    : [
-        `# AICmd terminal: ${name}`,
-        target ? `- Target: ${target}` : '',
-        '- Status: bound to this conversation; tools need no session id.',
-        '',
-        kind === 'rdp'
-          ? 'Operate the desktop with rdp_* tools (real GUI actions, audited):'
-          : 'Operate it with the AICmd tools enabled in this conversation:',
-        ...(kind === 'rdp'
-          ? ['- rdp_screenshot: capture screen to a local file', '- rdp_click / rdp_type / rdp_key / rdp_clipboard / rdp_upload: operate the GUI']
-          : []),
-        '- Before destructive actions, use aicmd_sessionRead to inspect and explain the concrete impact in your reply; the blocklist is not exhaustive.',
-        '- aicmd_sessionInfo: terminal info',
-        '- aicmd_sessionRead: read the current screen',
-        '- aicmd_sessionExec: run a command in the visible terminal (audited)',
-        '- aicmd_sessionOutput: read remaining truncated output',
-        '- aicmd_sessionInterrupt: interrupt the running command',
-        '- aicmd_sessionDetach: detach the terminal',
-      ];
-  fs.writeFileSync(file, lines.filter(Boolean).join('\n'), 'utf8');
-  return vscode.Uri.file(file);
-}
-
 function hostName(): string {
   const env = vscode.env as any;
   return `${env?.appName || ''} ${env?.appHost || ''}`;
@@ -108,13 +51,11 @@ function activeAiChatExtensions(): string[] {
  *
  * - CodeBuddy：codeAction + terminal mention，形成真正的 `@Terminal` 上下文项；
  * - Trae：workbench.action.chat.icube.open + terminalPayload；
- * - 原生 VSCode 1.105+：workbench.action.chat.open + attachFiles，把以连接名
- *   命名的上下文文件作为单个引用加入输入框，不自动发送；1.99–1.104 退回工具引用，
- *   更早版本退回预填文本；
- * - Cursor / Windsurf：workbench.action.chat.open，以 isPartialQuery 把文本留在输入框；
+ * - 原生 VSCode / Cursor / Windsurf：workbench.action.chat.open，只传
+ *   { query, isPartialQuery }，把上下文预填到输入框且不自动发送；
  * - Cline / Continue / Roo Code：聚焦各自输入框后粘贴快照，不自动发送。
  *
- * 原生 VSCode 必须有常用 AI 对话插件处于激活状态才开放；桌面 Electron / 浏览器
+ * VSCode 宿主下入口恒显示，探测失败时退化为剪贴板；桌面 Electron / 浏览器
  * 根本不会加载本扩展。不调用后端 API，不注册 MCP server，也不绑定会话。
  */
 /** 后端绑定的会话（与 /api/mcp/bind 返回一致） */
@@ -625,31 +566,13 @@ export class ChatContextBridge implements vscode.Disposable {
           return true;
 
         case 'workbench-chat':
-          if (context.nativeTools && vsCodeAtLeast(1, 105)) {
-            // 以连接名命名的上下文文件 = 对话里的引用 chip。
-            // query 必须带实际内容：部分 fork 对空 query（' '）不会真正打开对话框，
-            // 或打开后输入框是空的，用户会以为点击没反应。
-            const reference = terminalReferenceFile(name, target, isRdp ? 'rdp' : 'terminal');
-            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: text,
-              isPartialQuery: true,
-              attachFiles: [reference],
-            });
-          } else if (context.nativeTools && vsCodeAtLeast(1, 99)) {
-            // 1.99–1.104 没有 attachFiles，退而使用工具引用。
-            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: isChinese
-                ? `[AICmd] 终端「${name}」${target ? `(${target})` : ''}已绑定，可直接使用下方 AICmd 引用查看屏幕或执行命令。`
-                : `[AICmd] Terminal "${name}"${target ? ` (${target})` : ''} is attached; use the AICmd reference below to read the screen or run commands.`,
-              isPartialQuery: true,
-              toolIds: [NATIVE_TOOL_REFERENCE_ID],
-            });
-          } else {
-            await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
-              query: text,
-              isPartialQuery: true,
-            });
-          }
+          // 官方 workbench.action.chat.open 只接受 query/isPartialQuery；
+          // attachFiles/toolIds 等非文档参数会让部分宿主（含 Copilot）打不开对话框。
+          // query 必须带实际内容，避免部分 fork 对空 query 打开后输入框是空的。
+          await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
+            query: text,
+            isPartialQuery: true,
+          });
           return true;
 
         case 'clipboard-focus':

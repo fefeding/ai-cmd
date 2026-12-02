@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.13
+
+- 修复 VSCode / Copilot 下点击「添加到 AI 对话」仍没有加入对话框的问题：`workbench.action.chat.open` 统一只传官方支持的 `query` / `isPartialQuery`，移除 `attachFiles` / `toolIds` 等非文档参数（部分宿主会因这些参数忽略打开请求）。
+
 ## 1.1.12
 
 - 修复「添加到 AI 对话」按钮点击后不打开 AI 对话框：workbench-chat 注入改用带内容的 query（空 query 在部分 fork 不会打开对话框）；clipboard / clipboard-focus 兜底也先尝试打开通用对话框，只有失败才退化为写剪贴板。
