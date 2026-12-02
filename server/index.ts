@@ -311,6 +311,22 @@ export async function handleRoutes(pathname: string, body: any) {
       return skill;
     }
 
+    // 当前连接（AI 会话对应机器）的记忆列表，供对话面板查看
+    if (pathname === '/api/ai/listMemories') {
+      const { sessionId } = body || {};
+      if (!sessionId) throw Error('Missing parameter: sessionId');
+      return aiService.listMemories(sessionId);
+    }
+
+    // 删除一条记忆：kind=workflow（操作路径）或 entry（自动抽取的长期记忆）
+    if (pathname === '/api/ai/deleteMemory') {
+      const { sessionId, kind, id } = body || {};
+      if (!sessionId) throw Error('Missing parameter: sessionId');
+      if (kind !== 'workflow' && kind !== 'entry') throw Error('Invalid parameter: kind');
+      if (!id) throw Error('Missing parameter: id');
+      return { deleted: aiService.deleteMemory(sessionId, kind, String(id)) };
+    }
+
     // ========== 审计日志 ==========
 
     // 查询审计日志

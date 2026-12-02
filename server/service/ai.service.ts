@@ -695,7 +695,7 @@ export class AIService {
   // ========== 操作路径记忆 ==========
 
   /** 组装本轮对话的 system prompt 覆盖片段：语言偏好 / 系统上下文 / RDP 规则 / 操作路径记忆 / Skill */
-  private async buildSystemPromptOverride(sessionId: string, locale?: string, skillId?: string): Promise<string> {
+  private async buildSystemPromptOverride(sessionId: string, locale?: string, skillId?: string, userMessage?: string): Promise<string> {
     let prompt = '';
 
     if (locale) {
@@ -717,11 +717,16 @@ export class AIService {
       }
     }
 
-    // 注入该服务器的历史操作路径（RDP 与纯终端会话都注入），避免每次重新摸索
+    // 注入该服务器的历史操作路径（RDP 与纯终端会话都注入），避免每次重新摸索；
+    // 同时按本轮用户输入召回 agent-core 长期记忆，只带相关的几条。
     const memKey = this.memoryServerKey(sessionId);
     if (memKey) {
       const section = this.memory.buildPromptSection(memKey);
       if (section) prompt += `\n\n${section}`;
+      if (userMessage?.trim()) {
+        const recalled = await this.memory.buildRecallSection(memKey, userMessage);
+        if (recalled) prompt += `\n\n${recalled}`;
+      }
     }
 
     if (skillId && this.skillService) {
@@ -1089,7 +1094,7 @@ export class AIService {
     // 新一轮对话不继承上一轮未消费的截图
     this.pendingRdpImages.delete(sessionId);
 
-    const systemPromptOverride = await this.buildSystemPromptOverride(sessionId, locale, skillId);
+    const systemPromptOverride = await this.buildSystemPromptOverride(sessionId, locale, skillId, userMessage);
 
     // 加载并注入会话历史
     const savedHistory = this.loadChatMessages(sessionId);
@@ -1179,12 +1184,39 @@ export class AIService {
       eventCallback({ type: 'error', error: error.message || 'Agent runtime error' });
     } finally {
       this.abortControllers.delete(sessionId);
-      // 持久化 LLM 上下文消息
+      // 持久化 LLM 上下文消息；抽取记忆是 fire-and-forget，不阻塞对话收尾
       try {
         const snapshot = engine.getHistorySnapshot(sessionId);
-        if (snapshot && snapshot.length > 0) this.saveChatMessages(sessionId, snapshot);
+        if (snapshot && snapshot.length > 0) {
+          this.saveChatMessages(sessionId, snapshot);
+          if (!ctrl.signal.aborted) this.runMemoryExtraction(sessionId, snapshot);
+        }
       } catch { /* ignore */ }
     }
+  }
+
+  /** 对话结束后用 agent-core 的抽取器/聚合器提炼长期记忆，按当前连接隔离 */
+  private runMemoryExtraction(sessionId: string, messages: Message[]): void {
+    if (messages.filter((m) => m.role === 'user' || m.role === 'assistant').length < 2) return;
+    const key = this.memoryServerKey(sessionId);
+    const provider = this.ensureLLMProvider();
+    if (!key || !provider) return;
+    void this.memory.extractAndConsolidate(key, provider, messages)
+      .catch((err: any) => console.warn(`[AiMemory] extraction skipped: ${err?.message || err}`));
+  }
+
+  // ========== 记忆管理（供对话面板查看/删除） ==========
+
+  listMemories(aiSessionId: string): { serverKey: string; label?: string; workflows: unknown[]; entries: unknown[] } {
+    const key = this.memoryServerKey(aiSessionId);
+    if (!key) throw new Error('cannot identify the current server');
+    return { serverKey: key, ...this.memory.listMemories(key) };
+  }
+
+  deleteMemory(aiSessionId: string, kind: 'workflow' | 'entry', id: string): boolean {
+    const key = this.memoryServerKey(aiSessionId);
+    if (!key) throw new Error('cannot identify the current server');
+    return this.memory.deleteMemory(key, kind, id);
   }
 
   stopAgent(sessionId: string): boolean {
@@ -1211,6 +1243,11 @@ export class AIService {
     messages.push(...history);
     messages.push({ role: 'user', content: userMessage });
     history.push({ role: 'user', content: userMessage });
+    const memKey = this.memoryServerKey(sessionId);
+    if (memKey) {
+      const recalled = await this.memory.buildRecallSection(memKey, userMessage);
+      if (recalled) messages.splice(1, 0, { role: 'system', content: recalled });
+    }
 
     try {
       const response = await provider.chat({
@@ -1246,6 +1283,11 @@ export class AIService {
     messages.push(...history);
     messages.push({ role: 'user', content: userMessage });
     history.push({ role: 'user', content: userMessage });
+    const memKey = this.memoryServerKey(sessionId);
+    if (memKey) {
+      const recalled = await this.memory.buildRecallSection(memKey, userMessage);
+      if (recalled) messages.splice(1, 0, { role: 'system', content: recalled });
+    }
 
     let fullResponse = '';
     try {

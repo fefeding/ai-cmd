@@ -75,6 +75,16 @@ export function getSystemContext(sessionId: string) {
   return request<string>('/api/ai/getSystemContext', { sessionId }).then(unwrap);
 }
 
+// ========== 记忆（按当前连接隔离） ==========
+
+export function listMemories(sessionId: string) {
+  return request('/api/ai/listMemories', { sessionId }).then(unwrap);
+}
+
+export function deleteMemory(sessionId: string, kind: 'workflow' | 'entry', id: string) {
+  return request('/api/ai/deleteMemory', { sessionId, kind, id }).then(unwrap);
+}
+
 // ========== Skills ==========
 
 export function getSkills() {

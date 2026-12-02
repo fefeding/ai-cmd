@@ -24,6 +24,9 @@
           <button class="btn-ai-action" @click="toggleHistoryPanel" :title="t('ai.history')" :class="{ active: showHistoryPanel }">
             <i class="bi bi-clock-history"></i>
           </button>
+          <button class="btn-ai-action" @click="toggleMemoryPanel" :title="t('ai.memory')" :class="{ active: showMemoryPanel }">
+            <i class="bi bi-memory"></i>
+          </button>
           <button class="btn-ai-action" @click="handleClear" :title="t('ai.clearHistory')">
             <i class="bi bi-trash"></i>
           </button>
@@ -181,6 +184,52 @@
         <div v-if="historyList.length === 0" class="history-empty">
           {{ t('ai.noHistory') }}
         </div>
+      </div>
+    </div>
+
+    <!-- 当前机器的记忆面板：操作路径 + 自动抽取的长期记忆 -->
+    <div v-if="showMemoryPanel && activeTab === 'chat'" class="memory-panel">
+      <div class="memory-panel-header">
+        <span>
+          {{ t('ai.memory') }}
+          <span v-if="memoryData?.label" class="memory-machine"> · {{ memoryData.label }}</span>
+        </span>
+        <button class="btn-ai-action" @click="showMemoryPanel = false">
+          <i class="bi bi-x"></i>
+        </button>
+      </div>
+      <div v-if="memoryLoading" class="memory-empty">{{ t('ai.memoryLoading') }}</div>
+      <div v-else class="memory-list">
+        <template v-if="memoryData">
+          <div class="memory-section-title">{{ t('ai.memoryWorkflows') }} ({{ memoryData.workflows.length }})</div>
+          <div v-for="w in memoryData.workflows" :key="w.id" class="memory-item">
+            <div class="memory-item-top">
+              <span class="memory-name">{{ w.goal }}</span>
+              <button class="memory-delete" :title="t('ai.memoryDelete')" @click="deleteMemoryItem('workflow', w.id)">
+                <i class="bi bi-trash3"></i>
+              </button>
+            </div>
+            <div class="memory-steps">{{ w.steps.join(' → ') }}</div>
+            <div v-if="w.hints?.length" class="memory-hints">{{ w.hints.join('; ') }}</div>
+            <div class="memory-meta">
+              {{ t('ai.memorySaved') }} {{ w.saveCount }} · {{ t('ai.memoryUsed') }} {{ w.useCount }} · {{ formatTime(w.updatedAt) }}
+            </div>
+          </div>
+          <div class="memory-section-title">{{ t('ai.memoryFacts') }} ({{ memoryData.entries.length }})</div>
+          <div v-for="e in memoryData.entries" :key="e.id" class="memory-item">
+            <div class="memory-item-top">
+              <span class="memory-name">[{{ e.memoryLayer }}] {{ e.key }}</span>
+              <button class="memory-delete" :title="t('ai.memoryDelete')" @click="deleteMemoryItem('entry', e.id)">
+                <i class="bi bi-trash3"></i>
+              </button>
+            </div>
+            <div class="memory-steps memory-entry-content">{{ e.content }}</div>
+            <div class="memory-meta">{{ e.category }} · {{ formatTime(entryTime(e.updatedAt)) }}</div>
+          </div>
+          <div v-if="!memoryData.workflows.length && !memoryData.entries.length" class="memory-empty">
+            {{ t('ai.noMemory') }}
+          </div>
+        </template>
       </div>
     </div>
 
@@ -392,6 +441,38 @@ interface HistoryItem {
 }
 const showHistoryPanel = ref(false);
 const historyList = ref<HistoryItem[]>([]);
+
+interface MemoryWorkflow {
+  id: string;
+  goal: string;
+  steps: string[];
+  hints?: string[];
+  saveCount: number;
+  useCount: number;
+  updatedAt: number;
+}
+interface MemoryEntryItem {
+  id: string;
+  key: string;
+  content: string;
+  category: string;
+  memoryLayer: string;
+  updatedAt: string;
+}
+interface MemoryData {
+  serverKey: string;
+  label?: string;
+  workflows: MemoryWorkflow[];
+  entries: MemoryEntryItem[];
+}
+const showMemoryPanel = ref(false);
+const memoryData = ref<MemoryData | null>(null);
+const memoryLoading = ref(false);
+
+function entryTime(iso: string): number {
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
 
 // 当前正在构建的 assistant 消息
 let currentAssistantIdx = -1;
@@ -746,6 +827,7 @@ async function fetchAndShowSystemInfo() {
 
 // 历史对话面板
 function toggleHistoryPanel() {
+  showMemoryPanel.value = false;
   showHistoryPanel.value = !showHistoryPanel.value;
   if (showHistoryPanel.value) {
     fetchHistoryList();
@@ -760,6 +842,35 @@ async function fetchHistoryList() {
     }
   } catch (e) {
     console.warn('Failed to fetch history list:', e);
+  }
+}
+
+// 当前机器的记忆面板
+function toggleMemoryPanel() {
+  showHistoryPanel.value = false;
+  showMemoryPanel.value = !showMemoryPanel.value;
+  if (showMemoryPanel.value) fetchMemories();
+}
+
+async function fetchMemories() {
+  memoryLoading.value = true;
+  try {
+    memoryData.value = await aiService.listMemories(props.sessionId) as MemoryData;
+  } catch (e: any) {
+    memoryData.value = null;
+    console.warn('Failed to fetch memories:', e);
+  } finally {
+    memoryLoading.value = false;
+  }
+}
+
+async function deleteMemoryItem(kind: 'workflow' | 'entry', id: string) {
+  try {
+    const res = await aiService.deleteMemory(props.sessionId, kind, id);
+    if (!res?.deleted) return;
+    await fetchMemories();
+  } catch (e) {
+    console.warn('Failed to delete memory:', e);
   }
 }
 
@@ -1298,6 +1409,7 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   display: flex;
   flex-direction: column;
   height: 100%;
+  position: relative;
   background: var(--bg-dark);
   border-left: 1px solid var(--border-color);
 }
@@ -1966,6 +2078,73 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   color: var(--text-secondary);
   font-size: 12px;
 }
+
+/* 当前机器记忆面板：浮层覆盖消息区，避免把输入框挤出可视区域 */
+.memory-panel {
+  position: absolute;
+  top: 56px;
+  bottom: 68px;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-color);
+  background: rgb(var(--bg-dark-rgb) / 98%);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+}
+.memory-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid rgb(var(--overlay-rgb) / 5%);
+  position: sticky;
+  top: 0;
+  background: rgb(var(--bg-dark-rgb) / 98%);
+  z-index: 1;
+}
+.memory-machine { color: var(--accent); }
+.memory-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0 8px; }
+.memory-section-title {
+  padding: 8px 16px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.memory-item {
+  padding: 7px 16px;
+  border-bottom: 1px solid rgb(var(--overlay-rgb) / 3%);
+}
+.memory-item:hover { background: rgb(var(--overlay-rgb) / 6%); }
+.memory-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.memory-name { font-size: 12px; font-weight: 500; color: var(--text-primary); word-break: break-word; }
+.memory-delete {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.memory-delete:hover { color: var(--danger, #dc3545); }
+.memory-steps {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 60px;
+  overflow-y: auto;
+}
+.memory-entry-content { max-height: 90px; }
+.memory-hints { font-size: 10px; color: var(--warning); margin-top: 3px; word-break: break-word; }
+.memory-meta { font-size: 10px; color: var(--text-muted); margin-top: 3px; }
+.memory-empty { padding: 16px; text-align: center; color: var(--text-secondary); font-size: 12px; }
 
 .btn-ai-action.active {
   color: var(--accent);
