@@ -99,12 +99,6 @@
         "icon": "$(play)"
       },
       {
-        "command": "aicmd.openLocalDesktop",
-        "title": "%command.openLocalDesktop%",
-        "category": "AICmd",
-        "icon": "$(device-desktop)"
-      },
-      {
         "command": "aicmd.refresh",
         "title": "%command.refresh%",
         "category": "AICmd",

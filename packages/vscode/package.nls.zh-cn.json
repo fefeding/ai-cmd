@@ -3,7 +3,6 @@
   "description": "VS Code 内的 AI 远程机器操控：智能体通过命令行与 GUI 点击/输入操作 SSH 终端和 Windows RDP 桌面，支持看懂屏幕读文字、文件传输、命令审计、日志监控与多服务器批量运维。",
   "view.connections": "连接",
   "command.openTerminal": "打开连接（终端 / 远程桌面）",
-  "command.openLocalDesktop": "打开本机桌面",
   "command.refresh": "刷新连接",
   "command.addConnection": "新增连接",
   "command.editConnection": "编辑连接",

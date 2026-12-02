@@ -226,6 +226,17 @@ export class LocalDesktopService {
     return this.subscribers.size;
   }
 
+  /**
+   * 仅判断本机桌面模块是否可用；不抓屏、不查权限，供 UI 工具栏快速探测。
+   * 权限未授予时仍返回 supported=true，让用户可以进入页面按指引授权。
+   */
+  supported(): { supported: boolean; reason?: string } {
+    if (!this.ensure()) {
+      return { supported: false, reason: `桌面自动化模块不可用：${this.initError}` };
+    }
+    return { supported: true };
+  }
+
   async startCapture(fps = 10): Promise<LocalDesktopCapabilities> {
     const cap = await this.getSize();
     if (!cap.available) return cap;

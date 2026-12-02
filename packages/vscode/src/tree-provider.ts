@@ -108,35 +108,19 @@ export class AICmdTreeProvider
       'Double-click to open a local shell terminal'
     );
 
-    // 本机桌面不是连接，但作为显式入口常驻连接树；历史保存项不再重复展示。
-    const openDesktopLabel = t('打开本机桌面', 'Open Local Desktop');
-    const openDesktop = new vscode.TreeItem(
-      openDesktopLabel,
-      vscode.TreeItemCollapsibleState.None
-    );
-    openDesktop.iconPath = this.treeIcon('display');
-    openDesktop.command = {
-      command: 'aicmd.openLocalDesktop',
-      title: openDesktopLabel
-    };
-    openDesktop.tooltip = t(
-      '查看并控制运行 AICmd 的这台机器（默认只观看，按 Esc 退出控制）',
-      'View and control the machine running AICmd (view-only by default, Esc to exit control)'
-    );
-
     // 加载中 / 加载失败时先给出明确节点；只有成功拉取到空列表才显示"暂无连接"。
     // 注意不能 await：VSCode 在 getChildren 返回前不会渲染任何节点，
     // 异步等后端启动会先看到「没有数据提供方」的空视图。
     if (!this.connsCache) {
-      if (this.loadError) return [openAll, openDesktop, this.errorItem(this.loadError)];
+      if (this.loadError) return [openAll, this.errorItem(this.loadError)];
       this.loadConnections().catch(() => {});
-      return [openAll, openDesktop, this.loadingItem()];
+      return [openAll, this.loadingItem()];
     }
 
     try {
-      // 本机桌面不是连接，历史保存项不在树里重复展示
+      // 本机桌面不是连接，只从本地 Shell 工具栏打开，历史保存项不在树里重复展示
       const conns = (this.connsCache as AicmdConnection[]).filter(c => c.type !== 'local-desktop');
-      const items: vscode.TreeItem[] = [openAll, openDesktop];
+      const items: vscode.TreeItem[] = [openAll];
 
       if (conns.length > 0) {
         const byGroup = new Map<string, AicmdConnection[]>();

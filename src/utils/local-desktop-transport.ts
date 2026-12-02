@@ -9,6 +9,8 @@
  */
 import { getVscodeParentOrigin, isFromVscodeParent, isVscodeThemeHost } from './vscode-theme';
 
+const PROBE_MESSAGE = { type: 'supported' };
+
 export type DesktopMessageListener = (msg: any) => void;
 
 const BRIDGE_PREFIX = 'aicmd-desktop-';
@@ -131,22 +133,32 @@ export class LocalDesktopTransport {
  * 探测本机桌面端点是否可用（只判断是否收到 capabilities，不要求权限已授予，
  * 否则用户没法进入页面处理授权）。适用于 Web / Electron / VSCode 三种宿主。
  */
-export async function probeLocalDesktopSupport(timeoutMs = 4000): Promise<boolean> {
+export async function probeLocalDesktopSupport(timeoutMs = 8000): Promise<boolean> {
   const transport = new LocalDesktopTransport();
   return new Promise((resolve) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setInterval> | undefined;
     const finish = (supported: boolean) => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
+      if (retryTimer) clearInterval(retryTimer);
       transport.close();
       resolve(supported);
     };
+    const sendProbe = () => {
+      try { transport.send(PROBE_MESSAGE); } catch { /* ignore */ }
+    };
     transport.onMessage((msg) => {
-      if (msg?.type === 'capabilities') finish(true);
+      if (msg?.type === 'supported') finish(!!msg.supported);
+      // 兼容旧宿主：没有 supported 消息时，capabilities 仍代表端点可用
+      else if (msg?.type === 'capabilities') finish(true);
     });
     timer = setTimeout(() => finish(false), timeoutMs);
-    transport.connect().catch(() => finish(false));
+    transport.connect().then(sendProbe).catch(() => finish(false));
+    // 扩展宿主首次加载原生模块时，首条消息可能在父窗口尚未就绪时丢失；
+    // supported 探测很轻量（不抓屏），可以安全重发直到收到响应。
+    retryTimer = setInterval(sendProbe, 1000);
   });
 }

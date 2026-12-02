@@ -40,8 +40,13 @@ export function getVscodeParentOrigin(): string {
 
 /** 只接受来自扩展壳父窗口（且源匹配）的桥接消息，忽略 iframe 自身回显 */
 export function isFromVscodeParent(e: MessageEvent): boolean {
-  return !!e.source && e.source === window.parent
-    && (getVscodeParentOrigin() === '*' || e.origin === getVscodeParentOrigin());
+  if (!e.source || e.source !== window.parent) return false;
+  // VSCode / CodeBuddy WebView 的 ancestorOrigins 与 postMessage 的 event.origin
+  // 在不同 fork 里可能不一致（甚至拿不到 ancestorOrigins）。source 已精确等于
+  // 父窗口，足以证明消息来自扩展壳，不再用 origin 二次拒绝合法桥接消息。
+  if (isVscodeThemeHost()) return true;
+  const origin = getVscodeParentOrigin();
+  return origin === '*' || e.origin === origin;
 }
 
 /** xterm 主题（结构同 @xterm/xterm 的 ITheme，这里不引类型避免耦合） */

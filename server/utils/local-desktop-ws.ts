@@ -112,6 +112,11 @@ export function createLocalDesktopWs(options: LocalDesktopWsOptions) {
       inputBusy = inputBusy.then(async () => {
         try {
           switch (msg?.type) {
+            case 'supported': {
+              // 轻量探测：不抓屏、不查权限，权限未就绪时也让工具栏显示入口
+              send(ws, { type: 'supported', ...localDesktopService.supported() });
+              break;
+            }
             case 'start': {
               const result = await localDesktopService.startCapture(Number(msg.fps) || 10);
               if (!result.available) {

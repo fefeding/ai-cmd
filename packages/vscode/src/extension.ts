@@ -233,15 +233,6 @@ export function activate(context: vscode.ExtensionContext): void {
     (connectionId?: unknown, name?: string, connectionType?: string) =>
       openTerminal(context, startPort, toId(connectionId), name, connectionType)
   );
-  register('aicmd.openLocalDesktop', () =>
-    openTerminal(
-      context,
-      startPort,
-      '__local_desktop__',
-      t('本机桌面', 'Local Desktop'),
-      'local-desktop'
-    )
-  );
   register('aicmd.refresh', () => treeProvider.refresh());
   register('aicmd.toggleGroup', (name?: unknown) => {
     if (typeof name === 'string') treeProvider.toggleGroup(name);
@@ -910,6 +901,12 @@ async function handleLocalDesktopMessage(panel: vscode.WebviewPanel, msg: any): 
   }
   try {
     switch (msg.type) {
+      case 'aicmd-desktop-supported':
+        // 轻量探测：不抓屏、不查权限，避免扩展宿主首次加载原生模块超时导致按钮不显示
+        reply('aicmd-desktop-supported-response', typeof svc.supported === 'function'
+          ? svc.supported()
+          : { supported: true });
+        break;
       case 'aicmd-desktop-capabilities':
         reply('aicmd-desktop-capabilities-response', await svc.capabilities());
         break;
