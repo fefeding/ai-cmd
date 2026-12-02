@@ -1,6 +1,6 @@
 # AICmd — AI SSH / RDP 终端、远程桌面与运维智能体（VS Code 插件）
 
-**一个扩展即可在 VS Code 内使用 AI 驱动的 SSH 终端、Windows 远程桌面和本地 Shell。** 通过 SSH 连接服务器、用 RDP 打开图形化 Windows 桌面、让 AI Agent 用自然语言执行命令并分析日志、传输文件（SFTP / ZMODEM / RDP 剪贴板）、审计每条命令，并对多台服务器批量执行任务——无需离开编辑器。
+**一个扩展，把 VS Code 变成 AI 远程机器操控中心：SSH 终端、Windows 图形桌面（RDP），以及一个真正动手操作它们的 Agent——既能用命令行，也能用鼠标键盘。** 通过 SSH 连接服务器或 RDP 打开 Windows 桌面后，用自然语言说明需求即可：Agent 在 Shell 里执行命令、读日志；在桌面上能**看懂**屏幕、**读取**文字、点击、输入、打开网址、传输文件，就像有人坐在机器前操作。还支持文件传输（SFTP / ZMODEM / RDP 剪贴板）、命令审计与多机批量任务——无需离开编辑器。
 
 [English](https://github.com/fefeding/ai-cmd/blob/main/packages/vscode/README.md) · [GitHub 仓库](https://github.com/fefeding/ai-cmd) · [问题反馈](https://github.com/fefeding/ai-cmd/issues)
 
@@ -16,7 +16,7 @@
 |---|---|
 | **SSH 与本地终端** | 基于 `ssh2` / `node-pty` 的完整 xterm.js 终端（256 色、多标签页、自动重连） |
 | **Windows 远程桌面（RDP）** | 浏览器内 IronRDP-WASM 图形桌面——**无需 guacd、无需本地 RDP 客户端、目标机无需安装第三方软件**。支持鼠标/键盘、全屏、剪贴板同步和文件传输。 |
-| **AI Agent** | 兼容 OpenAI function calling（OpenAI / DeepSeek / 通义千问或任意兼容端点）：读取终端输出、执行命令并迭代直到任务完成 |
+| **能操控机器的 AI Agent** | 一个 Agent、两种操控方式：**Shell 操控**——读取终端输出、执行命令/脚本并迭代直到完成；**GUI 操控**——看懂 Windows 桌面、读取屏幕文字（OCR / 剪贴板）、点击、输入、打开网址、通过 12 个 `rdp_*` 工具传输文件。内置对话与编辑器「添加到 AI 对话」均可用。兼容 OpenAI function calling（OpenAI / DeepSeek / 通义千问或任意兼容端点）。 |
 | **Skills 技能** | 内置运维操作手册，并支持自定义 `/skill` Markdown 技能 |
 | **文件传输** | SFTP 上传/下载、`rz` / `sz` ZMODEM 原生另存对话框、RDP CLIPRDR 文件复制——本机复制后在远程桌面按 `Ctrl/Cmd + V`，或使用工具栏上传/下载按钮 |
 | **命令审计与回放** | AI 执行的每条命令都记录输出、耗时和状态；支持时间线、统计与 JSON / CSV 导出 |
@@ -35,13 +35,13 @@
    - **SSH**：填写主机、端口（22）、密码 / 私钥 → 打开终端；
    - **Windows 远程桌面（RDP）**：填写主机、端口（3389）、用户名 / 密码 → 打开图形桌面。
    在视图中点击连接即可打开。
-3. *可选*：点击机器人图标，设置兼容 OpenAI 的 API Key + Base URL，然后用自然语言提问，例如“检查磁盘占用并找出最大的日志文件”。
+3. *可选*：点击机器人图标，设置兼容 OpenAI 的 API Key + Base URL，然后让 Agent 操控机器——在 Shell 中：“检查磁盘占用并找出最大的日志文件”；在 RDP 桌面上：“打开屏幕上的计费系统，告诉我账户 12345 的余额”。Agent 会截图看懂桌面、通过 GUI 点击输入、用 OCR / 剪贴板读取文字并汇报结果。
 
 无需单独安装 AICmd——发布包自带前端和后端，按需在 `127.0.0.1` 启动服务，最后一个面板关闭时自动停止。
 
 ## 为什么选择 AICmd，而不是普通终端 / RDP 客户端？
 
-- **终端 + 桌面 + AI 运维一体**：真正的远程终端 *和* Windows 图形桌面 *和* 能根据所见内容采取行动的 Agent——无需 mstsc、无需 guacd、无需把输出复制到聊天机器人。
+- **会操控机器的 AI，而不只是聊天机器人**：真正的远程终端 *和* Windows 图形桌面，加上一个同时通过两者行动的 Agent——在 Shell 里执行命令，在 GUI 里点击输入。让它“装好并配置 X”或“读出这个 Windows 程序里显示的数值”，它会自己动手、观察结果并迭代——无需 mstsc、无需 guacd、无需把输出复制到聊天机器人。
 - **轻量远程桌面**：RDP 协议栈在浏览器 WebAssembly 中运行；本地服务只做字节隧道。目标机除 Windows 自带的远程桌面外无需安装任何软件。
 - **默认可审计**：AI 执行的每条命令都会被记录，并提供时间线、统计和导出供复查。
 - **面向多机**：批量命令、日志监控、跳板机 / Agent 转发工作流覆盖多服务器场景。

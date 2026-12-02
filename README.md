@@ -2,17 +2,21 @@
 
 **[中文文档](./README.zh.md)**
 
-An AI-powered web SSH terminal that combines a full-featured terminal emulator with an autonomous AI agent. The AI understands your system environment, executes commands, analyzes logs, manages services — all through natural language conversation.
+An AI-powered remote machine control platform. Connect to any server over SSH or any Windows desktop over RDP — then let an autonomous AI agent operate them for you. The agent runs commands in the terminal, and on a graphical desktop it sees the screen, reads text, clicks, types, opens URLs and moves files — all through natural language conversation.
+
+**Two kinds of machine control, one agent:** shell control (SSH / local terminal) for commands, logs and scripts, and GUI control (Windows RDP) where the agent watches the screen and drives the mouse and keyboard like a person sitting in front of the machine. Both are available in the built-in chat and can be bound to your editor's AI chat.
 
 ## Features
 
-### AI Agent
+### AI Agent — Machine Control, Not Just Chat
+The agent doesn't only answer questions — it **operates the connected machine**. In a shell it runs commands and scripts; on a Windows desktop it watches the screen and drives the mouse and keyboard. Both use the same OpenAI-compatible tool-calling loop and are available in the built-in chat and in an editor chat bound with **Add to AI Chat**.
+
 - **Autonomous Operation**: AI agent directly executes commands in the terminal via tool calling (OpenAI function calling protocol). It observes output, makes decisions, and iterates until the task is done.
 - **System Awareness**: Automatically detects OS, CPU, memory, disk, installed services, and available languages on first connection. The AI always knows what system it's working with.
 - **Language Adaptation**: AI automatically responds in the same language as the user's message. Falls back to the UI locale when the message language is ambiguous.
 - **Script Generation**: For complex multi-step tasks, the agent generates and executes scripts (Bash/Python/PowerShell) instead of running commands one by one.
 - **Cross-Platform Intelligence**: Adapts commands based on target OS — uses `systemctl` on Linux, `launchctl` on macOS, `Get-Service` on Windows.
-- **RDP GUI Control**: the same 12 `rdp_*` tools are available in the in-panel chat and in an editor chat bound with **Add to AI Chat** — screenshot/region crop, click/type/key, clipboard/paste, URL open, upload, batch and stability wait. Screenshots reach the model as images, not base64 text.
+- **RDP GUI Control — the agent drives the desktop**: the same 12 `rdp_*` tools are available in the in-panel chat and in an editor chat bound with **Add to AI Chat** — screenshot/region crop, click/type/key, clipboard/paste, URL open, upload, batch and stability wait. The agent *sees* the desktop (screenshots reach the model as images, not base64 text), *reads* it with local OCR or clipboard text, and *acts* on it — navigating Windows, filling forms, running GUI-only tools that have no CLI.
 
 ### Skills System
 - **Built-in Skills**: Pre-configured operational playbooks for common tasks:
@@ -221,6 +225,16 @@ AI: [generates and runs a ps/sort script, presents results as a table]
 
 You: Clean up Docker images older than 7 days
 AI: [runs docker system prune with filters, reports freed space]
+```
+
+### GUI Machine Control (Windows RDP)
+```
+You: On the Windows desktop, open the billing app and tell me the balance for account 12345
+AI: [takes a screenshot, reads the screen, opens the app by clicking/type,
+     copies the on-screen text via Ctrl+A/Ctrl+C, reads the clipboard, reports the balance]
+
+You: Open https://intranet.local/report in the desktop's browser
+AI: [uses rdp_open_url on the remote machine, waits for the page to settle, screenshots the result]
 ```
 
 ### Using Skills

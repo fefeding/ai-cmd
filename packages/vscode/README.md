@@ -1,6 +1,6 @@
 # AICmd — AI SSH / RDP Terminal, Remote Desktop & Agent for VS Code
 
-**One extension for AI-powered SSH terminals, Windows remote desktops, and local shells — right inside VS Code.** Connect to servers via SSH, open a graphical Windows desktop via RDP, let an AI agent run commands and analyze logs in natural language, transfer files (SFTP / ZMODEM / RDP clipboard), audit every command, and run batch jobs — without leaving your editor.
+**One extension that turns VS Code into an AI remote-machine control center: SSH terminals, graphical Windows desktops (RDP), and an agent that actually operates them — by command line and by mouse and keyboard.** Connect to a server over SSH or open a Windows desktop over RDP, then tell the AI what you need. It runs commands and reads logs in the shell, and on a desktop it *sees* the screen, reads text, clicks, types, opens URLs and moves files — like a person sitting in front of the machine. Transfer files (SFTP / ZMODEM / RDP clipboard), audit every command and run batch jobs — without leaving your editor.
 
 [中文文档](https://github.com/fefeding/ai-cmd/blob/main/packages/vscode/README.zh.md) · [GitHub repository](https://github.com/fefeding/ai-cmd) · [Report an issue](https://github.com/fefeding/ai-cmd/issues)
 
@@ -16,7 +16,7 @@
 |---|---|
 | **SSH & local terminal** | Full xterm.js terminal (256 colors, tabs, auto-reconnect) over `ssh2` / `node-pty` |
 | **Windows remote desktop (RDP)** | Graphical desktop via in-browser IronRDP-WASM — **no guacd, no local RDP client, no third-party software on the target**. Mouse/keyboard, fullscreen, clipboard sync and file transfer. |
-| **AI Agent** | OpenAI-compatible function calling (OpenAI / DeepSeek / Qwen / any compatible endpoint): the agent reads terminal output, executes commands and iterates until the task is done |
+| **AI agent that operates the machine** | Two control modes in one agent: **shell control** — reads terminal output, runs commands / scripts and iterates until done; **GUI control** — sees the Windows desktop, reads on-screen text (OCR / clipboard), clicks, types, opens URLs and transfers files via the 12 `rdp_*` tools. Works in the built-in chat and via **Add to AI Chat** in your editor chat. OpenAI-compatible function calling (OpenAI / DeepSeek / Qwen / any compatible endpoint). |
 | **Skills** | Built-in ops playbooks plus your own `/skill` markdown playbooks |
 | **File transfer** | SFTP upload / download, `rz` / `sz` ZMODEM with a native Save As dialog, and RDP CLIPRDR file copy — copy files locally and `Ctrl/Cmd + V` into the remote desktop, or use the toolbar upload / download buttons |
 | **Command audit & replay** | Every AI-executed command is recorded with output, duration and status; timeline, statistics and JSON / CSV export |
@@ -33,13 +33,13 @@
    - **SSH**: host, port (22), password / private key → opens a terminal;
    - **Windows Remote Desktop (RDP)**: host, port (3389), username / password → opens a graphical desktop.
    Click a connection in the view to open it.
-3. *Optional*: click the robot icon, set an OpenAI-compatible API Key + Base URL, then ask the agent things like *"check disk usage and find the biggest log files"*.
+3. *Optional*: click the robot icon, set an OpenAI-compatible API Key + Base URL, then let the agent operate the machine — in a shell: *"check disk usage and find the biggest log files"*; on an RDP desktop: *"open the billing app on screen and read me the balance for account 12345"*. The agent screenshots the desktop, clicks and types through the GUI, reads text via OCR / clipboard and reports back.
 
 No separate AICmd installation is needed — the distributed extension ships its own front-end and backend, starts the backend on demand on `127.0.0.1`, and stops it when the last panel closes.
 
 ## Why AICmd instead of a plain terminal / RDP client?
 
-- **Terminal + desktop + AI ops in one place**: a real remote terminal *and* a Windows graphical desktop *and* an agent that can act on what it sees — no mstsc, no guacd, no copy-pasting output into a chatbot.
+- **An AI that operates the machine, not just a chatbot**: a real remote terminal *and* a Windows graphical desktop, with an agent that acts through both — running commands in the shell and clicking/typing in the GUI. Ask it to "install and configure X" or "read the value shown in this Windows app" and it does the work, observing results and iterating — no mstsc, no guacd, no copy-pasting output into a chatbot.
 - **Lightweight remote desktop**: RDP runs via WebAssembly in the browser; the local service is just a thin byte tunnel. Nothing to install on the target beyond Windows' built-in Remote Desktop.
 - **Auditable by default**: every command executed by the AI is recorded, with a timeline, statistics and export for review.
 - **Fleet-aware**: batch commands, log monitoring and jump-host / agent-forwarding workflows across multiple servers.

@@ -4,7 +4,7 @@
   "packageManager": "pnpm@10.15.0",
   "private": false,
   "type": "commonjs",
-  "description": "AI-powered web SSH terminal with autonomous agent, skills, and file transfer",
+  "description": "AI-powered remote machine control: SSH terminal, Windows RDP desktop, and an autonomous agent that operates both via shell commands and GUI automation",
   "repository": {
     "type": "git",
     "url": "https://github.com/fefeding/ai-cmd"
