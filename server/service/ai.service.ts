@@ -201,7 +201,7 @@ Desktop working rules:
 11. Persistence: keep working until the user's goal is achieved or you hit a genuine blocker (login requiring the user's phone, missing credentials). Do not stop just because one path failed. If you do hit a blocker, state exactly what is needed from the user.
 12. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
 13. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.
-14. MEMORY: if a "[Remembered workflows on this machine]" section is provided, follow a matching path directly. After you successfully complete a non-trivial GUI task — especially one where you had to search or try multiple entrances — call remember_workflow(goal, steps, hints) to save the path for next time. Keep steps short and reusable; do not save credentials or one-off data.`;
+14. MEMORY: if a "[Remembered workflows on this machine]" section is provided, follow a matching path directly and, once the task is done, call mark_workflow_used(goal). After you successfully complete a non-trivial GUI task — especially one where you had to search or try multiple entrances — call remember_workflow(goal, steps, hints) to save the path for next time. Keep steps short and reusable; do not save credentials or one-off data.`;
 
 
 // ============================================================
@@ -594,24 +594,7 @@ export class AIService {
       category: 'builtin',
     });
 
-    // 操作路径记忆：按当前服务器隔离
-    const memoryServerKey = (sessionId: string): string => {
-      const rdp = this.rdpControl?.getClient?.(sessionId);
-      const rdpKey = serverKeyOf(rdp);
-      if (rdpKey) return rdpKey;
-      const shell = this.sshService?.getSession(this.resolveShellSession(sessionId));
-      return serverKeyOf(shell?.connection ? {
-        connectionId: shell.connection.id || shell.connection.connectionId,
-        host: shell.connection.host,
-        username: shell.connection.username,
-        name: shell.connection.name,
-      } : undefined);
-    };
-    const memoryLabel = (sessionId: string): string | undefined => {
-      const c = this.rdpControl?.getClient?.(sessionId);
-      return c?.name || c?.host || c?.connectionId;
-    };
-
+    // 操作路径记忆：按当前服务器隔离（实现见 memoryServerKey / memoryLabel）
     this.registerTool('remember_workflow', {
       type: 'function',
       function: {
@@ -639,16 +622,20 @@ export class AIService {
         },
       },
     }, async (args, sessionId) => {
-      const key = memoryServerKey(sessionId);
+      const key = this.memoryServerKey(sessionId);
       if (!key) return 'Error: cannot identify the current server; memory not saved.';
-      const { memory, action } = this.memory.remember(
-        key,
-        String(args.goal || ''),
-        Array.isArray(args.steps) ? args.steps : [],
-        Array.isArray(args.hints) ? args.hints : undefined,
-        memoryLabel(sessionId),
-      );
-      return `${action === 'created' ? 'Remembered' : 'Updated'} workflow "${memory.goal}" (${memory.steps.length} steps, used ${memory.useCount} time(s)).`;
+      try {
+        const { memory, action } = this.memory.remember(
+          key,
+          String(args.goal || ''),
+          Array.isArray(args.steps) ? args.steps : [],
+          Array.isArray(args.hints) ? args.hints : undefined,
+          this.memoryLabel(sessionId),
+        );
+        return `${action === 'created' ? 'Remembered' : 'Updated'} workflow "${memory.goal}" (${memory.steps.length} steps, saved ${memory.saveCount} time${memory.saveCount === 1 ? '' : 's'}, followed ${memory.useCount} time${memory.useCount === 1 ? '' : 's'}).`;
+      } catch (e: any) {
+        return `Error: ${e?.message || 'failed to save workflow'}`;
+      }
     });
 
     this.registerTool('list_workflows', {
@@ -659,11 +646,31 @@ export class AIService {
         parameters: { type: 'object', properties: {} },
       },
     }, async (_args, sessionId) => {
-      const key = memoryServerKey(sessionId);
+      const key = this.memoryServerKey(sessionId);
       if (!key) return 'Error: cannot identify the current server.';
       const items = this.memory.list(key);
       if (!items.length) return 'No remembered workflows for this machine yet.';
-      return items.map((w, i) => `${i + 1}. ${w.goal} (used ${w.useCount}x)\n   ${w.steps.join(' → ')}`).join('\n');
+      return items.map((w, i) => `${i + 1}. ${w.goal} (followed ${w.useCount}x, saved ${w.saveCount}x)\n   ${w.steps.join(' → ')}`).join('\n');
+    });
+
+    this.registerTool('mark_workflow_used', {
+      type: 'function',
+      function: {
+        name: 'mark_workflow_used',
+        description:
+          'Report that you completed a task by following one of the remembered workflows on this machine. ' +
+          'Call it once, right after finishing, so the most reliable paths rank first next time.',
+        parameters: {
+          type: 'object',
+          properties: { goal: { type: 'string', description: 'The goal text (or id) of the remembered workflow you followed.' } },
+          required: ['goal'],
+        },
+      },
+    }, async (args, sessionId) => {
+      const key = this.memoryServerKey(sessionId);
+      if (!key) return 'Error: cannot identify the current server.';
+      const w = this.memory.markUsed(key, String(args.goal || ''));
+      return w ? `Recorded: "${w.goal}" followed ${w.useCount} time(s).` : 'No matching remembered workflow found.';
     });
 
     this.registerTool('forget_workflow', {
@@ -678,11 +685,68 @@ export class AIService {
         },
       },
     }, async (args, sessionId) => {
-      const key = memoryServerKey(sessionId);
+      const key = this.memoryServerKey(sessionId);
       if (!key) return 'Error: cannot identify the current server.';
       const removed = this.memory.forget(key, String(args.goalOrId || ''));
       return removed ? 'Workflow forgotten.' : 'No matching workflow found.';
     });
+  }
+
+  // ========== 操作路径记忆 ==========
+
+  /** 组装本轮对话的 system prompt 覆盖片段：语言偏好 / 系统上下文 / RDP 规则 / 操作路径记忆 / Skill */
+  private async buildSystemPromptOverride(sessionId: string, locale?: string, skillId?: string): Promise<string> {
+    let prompt = '';
+
+    if (locale) {
+      const langName = locale.startsWith('zh') ? 'Chinese' : locale.startsWith('ja') ? 'Japanese' : locale.startsWith('ko') ? 'Korean' : 'English';
+      prompt += `\n\n[User's UI language preference: ${langName} (${locale}). If the user's message language is ambiguous, prefer responding in ${langName}.]`;
+    }
+
+    const sysContext = await this.getSessionContext(sessionId);
+    if (sysContext && sysContext !== 'Failed to collect system info') {
+      prompt += `\n\n${sysContext}`;
+    }
+    if (this.rdpControl?.isAlive(sessionId)) {
+      prompt += `\n\n${RDP_AGENT_PROMPT}`;
+      const boundShell = this.aiShellSessions.get(sessionId);
+      if (boundShell) {
+        prompt += `\n\n[A bound shell session is available: ${boundShell}. Use execute_command / read_terminal for shell work, and rdp_screenshot to visually verify GUI results.]`;
+      } else {
+        prompt += `\n\n[No shell session is bound to this desktop. If shell tools fail, ask the user to bind one in the RDP AI panel.]`;
+      }
+    }
+
+    // 注入该服务器的历史操作路径（RDP 与纯终端会话都注入），避免每次重新摸索
+    const memKey = this.memoryServerKey(sessionId);
+    if (memKey) {
+      const section = this.memory.buildPromptSection(memKey);
+      if (section) prompt += `\n\n${section}`;
+    }
+
+    if (skillId && this.skillService) {
+      const skill = this.skillService.getSkill(skillId);
+      if (skill) {
+        prompt += `\n\n## Current Task Instructions (Skill: ${skill.name})\n\n${skill.content}`;
+      }
+    }
+    return prompt;
+  }
+
+  /** 当前 AI 会话对应的服务器标识：RDP 客户端优先，其次绑定的/自身的终端会话 */
+  private memoryServerKey(sessionId: string): string {
+    const rdpKey = serverKeyOf(this.rdpControl?.getClient?.(sessionId));
+    if (rdpKey) return rdpKey;
+    const shell = this.sshService?.getSession(this.resolveShellSession(sessionId));
+    return serverKeyOf(shell ? { connectionId: shell.connectionId, name: shell.name } : undefined);
+  }
+
+  /** 记忆文件里展示用的服务器标签 */
+  private memoryLabel(sessionId: string): string | undefined {
+    const c = this.rdpControl?.getClient?.(sessionId);
+    if (c?.name || c?.host || c?.connectionId) return c.name || c.host || c.connectionId;
+    const shell = this.sshService?.getSession(this.resolveShellSession(sessionId));
+    return shell?.name || shell?.connectionId;
   }
 
   /** 注册 RDP 桌面操作工具。工具本体在浏览器 rdp-tab.vue 执行，这里只做转发。 */
@@ -1008,41 +1072,7 @@ export class AIService {
     // 新一轮对话不继承上一轮未消费的截图
     this.pendingRdpImages.delete(sessionId);
 
-    // 构建 system prompt 覆盖片段
-    let systemPromptOverride = '';
-
-    if (locale) {
-      const langName = locale.startsWith('zh') ? 'Chinese' : locale.startsWith('ja') ? 'Japanese' : locale.startsWith('ko') ? 'Korean' : 'English';
-      systemPromptOverride += `\n\n[User's UI language preference: ${langName} (${locale}). If the user's message language is ambiguous, prefer responding in ${langName}.]`;
-    }
-
-    const sysContext = await this.getSessionContext(sessionId);
-    if (sysContext && sysContext !== 'Failed to collect system info') {
-      systemPromptOverride += `\n\n${sysContext}`;
-    }
-    if (this.rdpControl?.isAlive(sessionId)) {
-      systemPromptOverride += `\n\n${RDP_AGENT_PROMPT}`;
-      const boundShell = this.aiShellSessions.get(sessionId);
-      if (boundShell) {
-        systemPromptOverride += `\n\n[A bound shell session is available: ${boundShell}. Use execute_command / read_terminal for shell work, and rdp_screenshot to visually verify GUI results.]`;
-      } else {
-        systemPromptOverride += `\n\n[No shell session is bound to this desktop. If shell tools fail, ask the user to bind one in the RDP AI panel.]`;
-      }
-      // 注入该服务器的历史操作路径，避免每次重新摸索
-      const client = this.rdpControl.getClient(sessionId);
-      const memKey = serverKeyOf(client);
-      if (memKey) {
-        const section = this.memory.buildPromptSection(memKey);
-        if (section) systemPromptOverride += `\n\n${section}`;
-      }
-    }
-
-    if (skillId && this.skillService) {
-      const skill = this.skillService.getSkill(skillId);
-      if (skill) {
-        systemPromptOverride += `\n\n## Current Task Instructions (Skill: ${skill.name})\n\n${skill.content}`;
-      }
-    }
+    const systemPromptOverride = await this.buildSystemPromptOverride(sessionId, locale, skillId);
 
     // 加载并注入会话历史
     const savedHistory = this.loadChatMessages(sessionId);

@@ -387,7 +387,7 @@ AI Agent 自动检测目标操作系统并选择合适的命令。
 
 **图片 token 优化**：提示词会引导 Agent「文本优先」——读文字用 `copy_text` / `read_clipboard`，截图只用于布局与图标；观察画面用 `rdp_screenshot dedupe=true`（画面未变则无图附上），发现 `diffRegion` 后用 `region` 细看而非再拉整屏；每轮最多附带 2 张截图（原为 4 张）。`find_text` 先走客户端 OCR，失败才用 LLM 视觉。
 
-**操作路径记忆**：内置对话会按服务器（`connectionId` / `host`）隔离记住你摸索出的常用路径。完成较复杂的 GUI 任务（尤其是靠搜索或试了多个入口才走通的）后，Agent 会调用 `remember_workflow(goal, steps, hints)` 保存；下次在同一台机器上对话时，这些路径会自动注入提示词，直接照做而不用重新摸索。可用 `list_workflows` 查看、`forget_workflow` 删除。记忆保存在数据目录 `ai-memory/`（文件名是服务器标识的哈希，不含明文），不保存凭据。
+**操作路径记忆**：内置对话会按服务器（`connectionId` / `host`）隔离记住你摸索出的常用路径，RDP 桌面与纯 SSH 终端都支持。完成较复杂的 GUI 任务（尤其是靠搜索或试了多个入口才走通的）后，Agent 会调用 `remember_workflow(goal, steps, hints)` 保存；下次在同一台机器上对话时，这些路径会自动注入提示词，直接照做而不用重新摸索，完成后通过 `mark_workflow_used(goal)` 记录一次成功复用（用于可靠度排序）。可用 `list_workflows` 查看、`forget_workflow` 删除。记忆保存在数据目录 `ai-memory/`（文件名是服务器标识的哈希，不含明文），不保存凭据。
 
 **Agent 执行预算**：内置对话的单轮预算为 60 次迭代（消息窗口 200 条）。接近上限时会通过 `steer` 注入效率提示（优先 `rdp_batch` / `click_text`、用顶部搜索框而非层层菜单、不要重复截图）；若仍触顶且任务未完成，会自动清理强制总结并续跑最多 2 次，仍无法完成时才停止并说明原因。用户随时可点「停止」中断。
 
