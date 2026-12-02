@@ -18,6 +18,7 @@ import { RDP_TOOLS, rdpTimeoutMs, collectRdpImages, summarizeRdpResult, normaliz
 import type { RdpMethod } from '../rdp-tools';
 import { BatchFailure } from './rdp-control.service';
 import type { RdpVisionLocator, RdpVisionMatch } from './rdp-control.service';
+import { AiMemoryService, serverKeyOf } from './ai-memory.service';
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
@@ -106,7 +107,7 @@ interface IRdpControl {
   call<T = any>(sessionId: string, method: string, params?: Record<string, any>, timeoutMs?: number): Promise<T>;
   isAlive(sessionId: string): boolean;
   cancel(sessionId: string): void;
-  getClient?(sessionId: string): { host?: string; username?: string; name?: string } | undefined;
+  getClient?(sessionId: string): { connectionId?: string; host?: string; username?: string; name?: string } | undefined;
   setVisionLocator?(locator: RdpVisionLocator): void;
 }
 
@@ -199,7 +200,8 @@ Desktop working rules:
 10. Desktop navigation strategy (generic, applies to any app): desktop applications usually expose a global search box in the top bar — prefer typing what you need there over drilling through menus. Do NOT assume mobile-app navigation paths ("Me → Services → …") exist on the desktop version. If one entrance fails, try the search box before clicking through more menus. Never repeat an identical screenshot/wait more than twice — change approach or report what you found.
 11. Persistence: keep working until the user's goal is achieved or you hit a genuine blocker (login requiring the user's phone, missing credentials). Do not stop just because one path failed. If you do hit a blocker, state exactly what is needed from the user.
 12. Actions are executed immediately and are only constrained by audit logging and user stop; never claim you need confirmation. Be careful: these are real clicks on a real machine.
-13. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.`;
+13. If a task can be done through a shell, use the bound shell session instead of GUI clicks when available.
+14. MEMORY: if a "[Remembered workflows on this machine]" section is provided, follow a matching path directly. After you successfully complete a non-trivial GUI task — especially one where you had to search or try multiple entrances — call remember_workflow(goal, steps, hints) to save the path for next time. Keep steps short and reusable; do not save credentials or one-off data.`;
 
 
 // ============================================================
@@ -228,6 +230,8 @@ export class AIService {
   private skillService?: ISkillService;
   private auditService?: AuditService;
   private rdpControl?: IRdpControl;
+  /** 按服务器隔离的操作路径记忆 */
+  private readonly memory = new AiMemoryService();
   /** RDP AI 会话 -> 用户显式绑定的终端会话（混合模式） */
   private aiShellSessions = new Map<string, string>();
   /** 工具执行后待附加到下一轮 LLM 输入的截图队列（sessionId -> data URI 列表；batch 可能产生多张） */
@@ -589,6 +593,96 @@ export class AIService {
       },
       category: 'builtin',
     });
+
+    // 操作路径记忆：按当前服务器隔离
+    const memoryServerKey = (sessionId: string): string => {
+      const rdp = this.rdpControl?.getClient?.(sessionId);
+      const rdpKey = serverKeyOf(rdp);
+      if (rdpKey) return rdpKey;
+      const shell = this.sshService?.getSession(this.resolveShellSession(sessionId));
+      return serverKeyOf(shell?.connection ? {
+        connectionId: shell.connection.id || shell.connection.connectionId,
+        host: shell.connection.host,
+        username: shell.connection.username,
+        name: shell.connection.name,
+      } : undefined);
+    };
+    const memoryLabel = (sessionId: string): string | undefined => {
+      const c = this.rdpControl?.getClient?.(sessionId);
+      return c?.name || c?.host || c?.connectionId;
+    };
+
+    this.registerTool('remember_workflow', {
+      type: 'function',
+      function: {
+        name: 'remember_workflow',
+        description:
+          'Remember a reusable operation path on THIS machine/server so future conversations can reuse it instead of exploring. ' +
+          'Call this after successfully completing a multi-step task, especially when you had to search or try multiple menus. ' +
+          'Keep steps concise and ordered. Memories are isolated per server.',
+        parameters: {
+          type: 'object',
+          properties: {
+            goal: { type: 'string', description: 'What the user wanted to accomplish, e.g. "查看理财通资产".' },
+            steps: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Ordered concrete steps (app entry, menu clicks, search terms, tabs to open).',
+            },
+            hints: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional gotchas, e.g. "no Me→Services on desktop; use top search box".',
+            },
+          },
+          required: ['goal', 'steps'],
+        },
+      },
+    }, async (args, sessionId) => {
+      const key = memoryServerKey(sessionId);
+      if (!key) return 'Error: cannot identify the current server; memory not saved.';
+      const { memory, action } = this.memory.remember(
+        key,
+        String(args.goal || ''),
+        Array.isArray(args.steps) ? args.steps : [],
+        Array.isArray(args.hints) ? args.hints : undefined,
+        memoryLabel(sessionId),
+      );
+      return `${action === 'created' ? 'Remembered' : 'Updated'} workflow "${memory.goal}" (${memory.steps.length} steps, used ${memory.useCount} time(s)).`;
+    });
+
+    this.registerTool('list_workflows', {
+      type: 'function',
+      function: {
+        name: 'list_workflows',
+        description: 'List the operation workflows remembered for the current machine/server. No parameters needed.',
+        parameters: { type: 'object', properties: {} },
+      },
+    }, async (_args, sessionId) => {
+      const key = memoryServerKey(sessionId);
+      if (!key) return 'Error: cannot identify the current server.';
+      const items = this.memory.list(key);
+      if (!items.length) return 'No remembered workflows for this machine yet.';
+      return items.map((w, i) => `${i + 1}. ${w.goal} (used ${w.useCount}x)\n   ${w.steps.join(' → ')}`).join('\n');
+    });
+
+    this.registerTool('forget_workflow', {
+      type: 'function',
+      function: {
+        name: 'forget_workflow',
+        description: 'Remove a remembered workflow by its goal or id on the current machine/server.',
+        parameters: {
+          type: 'object',
+          properties: { goalOrId: { type: 'string', description: 'The goal text or memory id to remove.' } },
+          required: ['goalOrId'],
+        },
+      },
+    }, async (args, sessionId) => {
+      const key = memoryServerKey(sessionId);
+      if (!key) return 'Error: cannot identify the current server.';
+      const removed = this.memory.forget(key, String(args.goalOrId || ''));
+      return removed ? 'Workflow forgotten.' : 'No matching workflow found.';
+    });
   }
 
   /** 注册 RDP 桌面操作工具。工具本体在浏览器 rdp-tab.vue 执行，这里只做转发。 */
@@ -933,6 +1027,13 @@ export class AIService {
         systemPromptOverride += `\n\n[A bound shell session is available: ${boundShell}. Use execute_command / read_terminal for shell work, and rdp_screenshot to visually verify GUI results.]`;
       } else {
         systemPromptOverride += `\n\n[No shell session is bound to this desktop. If shell tools fail, ask the user to bind one in the RDP AI panel.]`;
+      }
+      // 注入该服务器的历史操作路径，避免每次重新摸索
+      const client = this.rdpControl.getClient(sessionId);
+      const memKey = serverKeyOf(client);
+      if (memKey) {
+        const section = this.memory.buildPromptSection(memKey);
+        if (section) systemPromptOverride += `\n\n${section}`;
       }
     }
 
