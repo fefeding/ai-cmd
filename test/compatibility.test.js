@@ -19,6 +19,8 @@ const vscodeStub = {
   commands: { getCommands: async () => [], executeCommand: async () => undefined },
   extensions: { all: [] },
   env: { appName: 'Visual Studio Code', appHost: 'desktop' },
+  window: { showErrorMessage: () => undefined, showInformationMessage: () => undefined },
+  Uri: { file: (p) => ({ fsPath: p }) },
   version: '1.99.0',
 };
 const vscodeStubPath = path.join(compiledDir, 'vscode-stub.cjs');
@@ -262,3 +264,76 @@ test('attachToChat：chat.open 与视图命令都不可用时退到快速聊天�
   assert.equal(clipboard, '', '快速聊天成功时不应只写剪贴板');
 });
 
+test('attachToChat：CodeBuddy 宿主走 codeAction，携带 terminal mention 且不自动发送', async () => {
+  const { ChatContextBridge } = loadModule('mcp-bridge.ts');
+  const calls = [];
+  vscodeStub.commands.getCommands = async () => ['tencentcloud.codingcopilot.codeAction'];
+  vscodeStub.commands.executeCommand = async (id, args) => { calls.push({ id, args }); };
+  vscodeStub.extensions.all = [{ id: 'tencentcloud.codingcopilot', isActive: true }];
+  vscodeStub.env.appName = 'CodeBuddy';
+
+  const bridge = new ChatContextBridge();
+  assert.equal(await bridge.attachToChat({ sessionId: 's3', snapshot: 'out', sessionKind: 'terminal' }), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'tencentcloud.codingcopilot.codeAction');
+  assert.equal(calls[0].args.options.autoSend, false);
+  assert.equal(calls[0].args.contextsInfo[0].mentionType, 'terminal');
+  assert.match(calls[0].args.contextsInfo[0].label, /@Terminal/);
+  vscodeStub.env.appName = 'Visual Studio Code';
+});
+
+test('attachToChat：宿主命令抛错时不静默，记录日志并返回 false', async () => {
+  const { ChatContextBridge } = loadModule('mcp-bridge.ts');
+  const logs = [];
+  vscodeStub.commands.getCommands = async () => ['tencentcloud.codingcopilot.codeAction'];
+  vscodeStub.commands.executeCommand = async () => { throw new Error('command rejected'); };
+  vscodeStub.extensions.all = [{ id: 'tencentcloud.codingcopilot', isActive: true }];
+  let shown = '';
+  vscodeStub.window.showErrorMessage = (m) => { shown = m; };
+
+  const bridge = new ChatContextBridge();
+  bridge.log = (line) => logs.push(line);
+  assert.equal(await bridge.attachToChat({ sessionId: 's4', snapshot: 'out' }), false);
+  assert.ok(logs.some((l) => /failed \(codebuddy\): command rejected/.test(l)), '应记录失败原因');
+  assert.match(shown, /command rejected/);
+});
+
+// ---------------------------------------------------------------------------
+// iframe → 扩展壳 postMessage 的 targetOrigin：必须是 '*'
+// ---------------------------------------------------------------------------
+
+test('getVscodeParentOrigin：恒为 *，避免 ancestorOrigins 不匹配导致消息被静默丢弃', () => {
+  const { getVscodeParentOrigin } = loadModule('../../../src/utils/vscode-theme.ts');
+  assert.equal(getVscodeParentOrigin(), '*');
+});
+
+
+test('attachToChat：原生 VSCode 1.105+ 用 attachFiles 引用块，而非长文本', async () => {
+  const { ChatContextBridge } = loadModule('mcp-bridge.ts');
+  const calls = [];
+  vscodeStub.commands.getCommands = async () => ['workbench.action.chat.open', 'workbench.view.chat'];
+  vscodeStub.commands.executeCommand = async (id, args) => { calls.push({ id, args }); };
+  vscodeStub.extensions.all = [{ id: 'GitHub.copilot-chat', isActive: true }];
+  vscodeStub.env.appName = 'Visual Studio Code';
+  vscodeStub.version = '1.105.0';
+
+  const longSnapshot = '[AICmd] channel info\n' + 'x'.repeat(500);
+  const bridge = new ChatContextBridge();
+  assert.equal(await bridge.attachToChat({ sessionId: 's5', sessionName: 'srv', snapshot: longSnapshot, nativeTools: true }), true);
+
+  const chatCall = calls.find((c) => c.id === 'workbench.action.chat.open');
+  assert.ok(chatCall, '应调用 chat.open');
+  assert.ok(Array.isArray(chatCall.args.attachFiles) && chatCall.args.attachFiles.length === 1,
+    '1.105+ 必须用 attachFiles 传单个引用文件');
+  assert.equal(chatCall.args.isPartialQuery, true);
+  assert.ok(chatCall.args.query.length < 120, '输入框 query 应是短提示，不能是长文本');
+  assert.ok(!chatCall.args.query.includes('x'.repeat(100)), '长快照不能出现在 query 里');
+
+  // 引用文件内容应包含完整上下文
+  const fs = require('node:fs');
+  const refFile = chatCall.args.attachFiles[0].fsPath;
+  const fileContent = fs.readFileSync(refFile, 'utf8');
+  assert.ok(fileContent.includes('x'.repeat(100)), '完整上下文应写进引用文件');
+  fs.unlinkSync(refFile);
+  vscodeStub.version = '1.99.0';
+});

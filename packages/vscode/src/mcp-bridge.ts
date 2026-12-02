@@ -35,6 +35,31 @@ export interface TerminalChatContext {
   nativeTools?: boolean;
 }
 
+/** 原生 VSCode 中代表「已绑定终端」的单个工具引用（package.json 中声明）。 */
+const NATIVE_TOOL_REFERENCE_ID = 'aicmd_sessionInfo';
+
+function vsCodeAtLeast(major: number, minor: number): boolean {
+  const [currentMajor, currentMinor] = vscode.version.split('.').map(Number);
+  return currentMajor > major || (currentMajor === major && currentMinor >= minor);
+}
+
+/**
+ * 用连接名生成一个上下文文件，作为原生 VSCode 聊天输入框里的引用 chip。
+ *
+ * 官方 VSCode 1.105+ 的 chat.open 支持 attachFiles：传进去的文件会以
+ * `@文件名` 引用块形式出现在输入框，内容作为附件交给模型，而不是把几百行
+ * 终端快照/通道信息直接灌进输入框变成一大段文字。这是 4b2462e 引入的
+ * 「原生 VSCode 引用块」行为，1.1.13 误删，这里恢复。
+ */
+function terminalReferenceFile(name: string, content: string): vscode.Uri {
+  const safeName = name.replace(/[^\p{L}\p{N}._@-]+/gu, '_').slice(0, 80) || 'AICmd';
+  const dir = path.join(os.tmpdir(), 'aicmd-chat');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, safeName);
+  fs.writeFileSync(file, content, 'utf8');
+  return vscode.Uri.file(file);
+}
+
 function hostName(): string {
   const env = vscode.env as any;
   return `${env?.appName || ''} ${env?.appHost || ''}`;
@@ -62,7 +87,14 @@ const CHAT_VIEW_COMMANDS = [
  * 再用 isPartialQuery 预填；最后用快速聊天（workbench.action.chat.open
  * 的 quick 模式入口 workbench.action.quickChat）兜底，确保对话框一定出现。
  */
-async function openWorkbenchChat(text: string): Promise<void> {
+interface ChatOpenExtra {
+  /** 以引用 chip 加入输入框的文件（官方 1.105+ 支持） */
+  attachFiles?: vscode.Uri[];
+  /** 以工具引用加入输入框（官方 1.99–1.104 支持） */
+  toolIds?: string[];
+}
+
+async function openWorkbenchChat(text: string, extra: ChatOpenExtra = {}): Promise<void> {
   const commands = await vscode.commands.getCommands(true);
   const has = (id: string) => commands.includes(id);
   const errors: unknown[] = [];
@@ -79,10 +111,14 @@ async function openWorkbenchChat(text: string): Promise<void> {
   }
 
   // 2) 预填上下文：isPartialQuery 只写入输入框，不发送。
+  // attachFiles / toolIds 是官方 IChatViewOpenOptions 的合法字段：前者把上下文
+  // 作为「引用块」加入输入框，后者加入工具引用。仅在原生 VSCode 路径传入。
   try {
     await vscode.commands.executeCommand(COMMANDS.workbenchChat, {
       query: text,
       isPartialQuery: true,
+      ...(extra.attachFiles ? { attachFiles: extra.attachFiles } : {}),
+      ...(extra.toolIds ? { toolIds: extra.toolIds } : {}),
     });
     return;
   } catch (e) {
@@ -107,8 +143,10 @@ async function openWorkbenchChat(text: string): Promise<void> {
  *
  * - CodeBuddy：codeAction + terminal mention，形成真正的 `@Terminal` 上下文项；
  * - Trae：workbench.action.chat.icube.open + terminalPayload；
- * - 原生 VSCode / Cursor / Windsurf：workbench.action.chat.open，只传
- *   { query, isPartialQuery }，把上下文预填到输入框且不自动发送；
+ * - 原生 VSCode 1.105+：workbench.action.chat.open + attachFiles，把以连接名
+ *   命名的上下文文件作为单个「引用块」加入输入框（不灌长文本）；1.99–1.104
+ *   退回工具引用 chip，更早版本退回文本预填；
+ * - Cursor / Windsurf：workbench.action.chat.open，以 isPartialQuery 把文本留在输入框；
  * - Cline / Continue / Roo Code：聚焦各自输入框后粘贴快照，不自动发送。
  *
  * VSCode 宿主下入口恒显示，探测失败时退化为剪贴板；桌面 Electron / 浏览器
@@ -528,6 +566,9 @@ export class McpToolBridge implements vscode.Disposable {
 }
 
 export class ChatContextBridge implements vscode.Disposable {
+  /** 调试用日志（由扩展注入输出面板），用于暴露宿主命令失败的真实原因 */
+  log: ((line: string) => void) | undefined;
+
   async capability(): Promise<ChatContextCapability> {
     try {
       return detectChatCapability({
@@ -541,6 +582,7 @@ export class ChatContextBridge implements vscode.Disposable {
   }
 
   async attachToChat(context: TerminalChatContext): Promise<boolean> {
+    let adapter = 'unknown';
     try {
       // 入口已在 WebView 侧无条件显示；宿主探测失败时也要能交付，最差写剪贴板。
       const detected = await this.capability();
@@ -548,6 +590,11 @@ export class ChatContextBridge implements vscode.Disposable {
         detected.available && detected.adapter
           ? detected
           : { available: true, adapter: 'clipboard', host: detected.host };
+      adapter = capability.adapter || 'unknown';
+      this.log?.(
+        `[AICmd] attachToChat adapter=${adapter} host=${capability.host || ''} ` +
+          `sessionKind=${context.sessionKind || 'terminal'} nativeTools=${!!context.nativeTools}`
+      );
 
       const isRdp = context.sessionKind === 'rdp';
       const name = context.sessionName || context.sessionId || t('终端', 'Terminal');
@@ -622,7 +669,30 @@ export class ChatContextBridge implements vscode.Disposable {
           return true;
 
         case 'workbench-chat':
-          await openWorkbenchChat(text);
+          if (context.nativeTools && vsCodeAtLeast(1, 105)) {
+            // 原生 VSCode 1.105+：完整上下文写进以连接名命名的文件，用 attachFiles
+            // 作为「引用块」加入输入框；query 只放一句提示，不再是几百行文字。
+            const reference = terminalReferenceFile(name, text);
+            this.log?.(`[AICmd] attachToChat using file reference chip: ${reference.fsPath}`);
+            await openWorkbenchChat(
+              isChinese
+                ? `@${name} 已绑定 AICmd 终端，工具无需会话 id。`
+                : `@${name} AICmd terminal attached; tools need no session id.`,
+              { attachFiles: [reference] }
+            );
+          } else if (context.nativeTools && vsCodeAtLeast(1, 99)) {
+            // 1.99–1.104 没有 attachFiles，退而使用工具引用 chip。
+            this.log?.('[AICmd] attachToChat using tool reference chip');
+            await openWorkbenchChat(
+              isChinese
+                ? `[AICmd] 终端「${name}」${target ? `(${target})` : ''}已绑定，可直接使用下方 AICmd 引用查看屏幕或执行命令。`
+                : `[AICmd] Terminal "${name}"${target ? ` (${target})` : ''} is attached; use the AICmd reference below to read the screen or run commands.`,
+              { toolIds: [NATIVE_TOOL_REFERENCE_ID] }
+            );
+          } else {
+            // Cursor / Windsurf / 更早版本：文本预填。
+            await openWorkbenchChat(text);
+          }
           return true;
 
         case 'clipboard-focus':
@@ -657,7 +727,14 @@ export class ChatContextBridge implements vscode.Disposable {
         default:
           return false;
       }
-    } catch {
+    } catch (e) {
+      // 不要静默吞错：宿主命令拒绝 payload 时用户只会看到「点了没反应」，
+      // 把原因写到输出面板并弹错，便于定位是哪个宿主命令失败。
+      const message = (e as Error)?.message || String(e);
+      this.log?.(`[AICmd] attachToChat failed (${adapter}): ${message}`);
+      vscode.window.showErrorMessage(
+        t('添加到 AI 对话失败（', 'Failed to add to AI chat (') + adapter + t('）：', '): ') + message
+      );
       return false;
     }
   }

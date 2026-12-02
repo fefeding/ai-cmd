@@ -27,14 +27,15 @@ export interface VscodeThemePayload {
 type Listener = (payload: VscodeThemePayload) => void;
 
 /**
- * VSCode 扩展壳（父窗口）的源。Chromium 提供 ancestorOrigins，可用于替代
- * postMessage(..., '*')；拿不到时保留通配符，避免旧版 WebView 失效。
+ * 向扩展壳父窗口 postMessage 时使用的 targetOrigin。
+ *
+ * ⚠️ 必须返回 '*'。曾经用 ancestorOrigins 的最后一项当 targetOrigin，但在不同
+ * VSCode fork（CodeBuddy / Copilot 等）的 WebView 里，ancestorOrigins 与实际父窗口
+ * origin 经常不一致；targetOrigin 不匹配时浏览器会**静默丢弃**消息——不报错、
+ * 没有任何效果，表现为「添加到 AI 对话」点了没反应、主题/剪贴板桥接全部失效。
+ * 来源校验在扩展壳里按 e.source === frame.contentWindow 做，不依赖 targetOrigin。
  */
 export function getVscodeParentOrigin(): string {
-  try {
-    const ancestors = (window.location as any).ancestorOrigins;
-    if (ancestors && ancestors.length) return String(ancestors[ancestors.length - 1]);
-  } catch { /* WebView 不支持时回退 */ }
   return '*';
 }
 

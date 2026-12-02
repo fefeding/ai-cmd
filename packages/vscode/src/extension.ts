@@ -191,6 +191,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // 多编辑器对话上下文桥接：把终端输出快照塞进对话输入框
   chatBridge = new ChatContextBridge();
+  chatBridge.log = (line: string) => output.appendLine(line);
   context.subscriptions.push(chatBridge);
 
   // MCP 工具桥接：把会话绑定给 AI 对话，让 AI 能通过工具操作该终端
@@ -1052,9 +1053,17 @@ function wirePanel(
     // 终端右键「添加到 AI 对话」：绑定会话 + 注册 MCP 工具 + 塞入 @Terminal 上下文
     if (msg.type === 'aicmd-attach-chat') {
       const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+      output.appendLine(
+        `[AICmd] attach-chat received sessionId=${sessionId || '(empty)'} ` +
+          `kind=${msg.sessionKind || 'terminal'} type=${msg.connectionType || ''}`
+      );
       if (!sessionId) return;
       try {
         const result = await toolBridge!.attach(sessionId, extContext!.extensionPath);
+        output.appendLine(
+          `[AICmd] attach-chat bound registration=${result.registration} ` +
+            `channel=${result.channel ? 'yes' : 'none'}`
+        );
         const nativeTools = toolBridge!.nativeTools;
         const channel = result.channel;
         const quote = (value: string) => JSON.stringify(value);
@@ -1154,6 +1163,7 @@ function wirePanel(
           nativeTools,
         });
       } catch (e: any) {
+        output.appendLine(`[AICmd] attach-chat failed: ${e?.stack || e}`);
         vscode.window.showErrorMessage(
           t('添加到 AI 对话失败：', 'Failed to add terminal to AI chat: ') +
             (e?.message || String(e))

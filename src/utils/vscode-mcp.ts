@@ -47,7 +47,10 @@ let pollTimer: number | undefined;
 
 function post(msg: object): void {
   try {
-    window.parent?.postMessage(msg, getVscodeParentOrigin());
+    // targetOrigin 必须用 '*'：不同 VSCode fork 的 WebView 里 ancestorOrigins 与
+    // 实际父窗口 origin 经常不一致，targetOrigin 不匹配时浏览器会**静默丢弃**
+    // 消息——不报错、没效果。来源校验由扩展壳按 e.source === frame.contentWindow 做。
+    window.parent?.postMessage(msg, '*');
   } catch {
     /* ignore */
   }
