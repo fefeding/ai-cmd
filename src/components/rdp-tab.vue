@@ -154,7 +154,7 @@ const rootEl = ref<HTMLElement | null>(null);
 const viewportEl = ref<HTMLElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const overlayCanvasEl = ref<HTMLCanvasElement | null>(null);
-const aiOverlayEnabled = ref(false);
+const aiOverlayEnabled = ref(true);
 let aiOverlay: RdpAiOverlay | null = null;
 const aiChatRef = ref<any>(null);
 const showAIChat = ref(false);
@@ -206,6 +206,7 @@ function ensureAiOverlay(): RdpAiOverlay {
       getOverlayCanvas: () => overlayCanvasEl.value,
     });
   }
+  aiOverlay.setEnabled(aiOverlayEnabled.value);
   return aiOverlay;
 }
 
