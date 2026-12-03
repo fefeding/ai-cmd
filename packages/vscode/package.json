@@ -2,7 +2,7 @@
   "name": "vscode-aicmd",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.14",
+  "version": "1.1.15",
   "publisher": "fefeding",
   "license": "MIT",
   "repository": {

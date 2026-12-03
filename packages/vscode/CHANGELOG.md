@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.15
+
+- 修复 CodeBuddy / Copilot 等 VSCode fork 下点击「添加到 AI 对话」没有任何效果的问题：iframe 回传消息的 `targetOrigin` 恢复为 `*`（扩展壳仍按 `e.source` 校验消息方向），避免 fork 的 `ancestorOrigins` 与页面 URL 不一致导致消息被浏览器静默丢弃；绑定失败不再静默吞错，改为输出日志并提示。
+- 原生 VSCode 恢复「引用块」交互：VSCode 1.105+ 通过临时引用文件把当前 AICmd 会话作为 `attachFiles` 加入聊天输入框，只显示引用 chip，不再附加「已绑定 AICmd 终端」等多余话述；1.99–1.104 继续走 `toolIds` 兼容路径。MCP / 桥接 / 通道信息只随对话引用传递，解绑即失效，不写入宿主 MCP 配置。
+- 补充回归测试：覆盖 CodeBuddy `codeAction`、Copilot 先显示聊天视图再预填、原生 VSCode 引用 chip、无额外 query 文案、错误可见性以及 iframe origin 修复。
+
 ## 1.1.14
 
 - 修复 VSCode / Copilot 下点击「添加到 AI 对话」没有任何反应的问题。根因：`workbench.action.chat.open` 内部通过 `revealWidget()` 获取聊天 widget，**在聊天视图尚未创建时直接静默返回**，不报错也不弹窗。现在先显式打开聊天视图（`workbench.view.chat` 等），再用 `isPartialQuery` 预填上下文，并增加快速聊天（`workbench.action.quickChat`）兜底，确保对话框一定被打开。
