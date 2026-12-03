@@ -326,7 +326,7 @@ test('attachToChat：原生 VSCode 1.105+ 用 attachFiles 引用块，而非长�
   assert.ok(Array.isArray(chatCall.args.attachFiles) && chatCall.args.attachFiles.length === 1,
     '1.105+ 必须用 attachFiles 传单个引用文件');
   assert.equal(chatCall.args.isPartialQuery, true);
-  assert.ok(chatCall.args.query.length < 120, '输入框 query 应是短提示，不能是长文本');
+  assert.equal(chatCall.args.query.trim(), '', '输入框 query 必须为空：只显示引用 chip，不加任何话述');
   assert.ok(!chatCall.args.query.includes('x'.repeat(100)), '长快照不能出现在 query 里');
 
   // 引用文件内容应包含完整上下文

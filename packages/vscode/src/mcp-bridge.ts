@@ -671,15 +671,11 @@ export class ChatContextBridge implements vscode.Disposable {
         case 'workbench-chat':
           if (context.nativeTools && vsCodeAtLeast(1, 105)) {
             // 原生 VSCode 1.105+：完整上下文写进以连接名命名的文件，用 attachFiles
-            // 作为「引用块」加入输入框；query 只放一句提示，不再是几百行文字。
+            // 作为「引用块」加入输入框；query 留空（单个空格），输入框只显示引用 chip，
+            // 不多加任何话述（4b2462e 的原始行为）。
             const reference = terminalReferenceFile(name, text);
             this.log?.(`[AICmd] attachToChat using file reference chip: ${reference.fsPath}`);
-            await openWorkbenchChat(
-              isChinese
-                ? `@${name} 已绑定 AICmd 终端，工具无需会话 id。`
-                : `@${name} AICmd terminal attached; tools need no session id.`,
-              { attachFiles: [reference] }
-            );
+            await openWorkbenchChat(' ', { attachFiles: [reference] });
           } else if (context.nativeTools && vsCodeAtLeast(1, 99)) {
             // 1.99–1.104 没有 attachFiles，退而使用工具引用 chip。
             this.log?.('[AICmd] attachToChat using tool reference chip');
