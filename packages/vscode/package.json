@@ -2,7 +2,7 @@
   "name": "vscode-aicmd",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.15",
+  "version": "1.1.16",
   "publisher": "fefeding",
   "license": "MIT",
   "repository": {
@@ -307,13 +307,6 @@
           "command": "aicmd.browseRemote",
           "when": "view == aicmd.explorer",
           "group": "navigation@8"
-        }
-      ],
-      "editor/context": [
-        {
-          "command": "aicmd.runSelection",
-          "when": "editorTextFocus",
-          "group": "navigation@100"
         }
       ],
       "view/item/context": [

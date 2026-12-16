@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.16
+
+- 移除「在 AICmd 终端执行选中内容」编辑器右键菜单：该入口在所有文件/场景的右键中都出现，属于噪声；选中内容可直接复制，命令本身与 `Cmd/Ctrl+Alt+R` 快捷键仍保留，可主动触发。
+
 ## 1.1.15
 
 - 修复 CodeBuddy / Copilot 等 VSCode fork 下点击「添加到 AI 对话」没有任何效果的问题：iframe 回传消息的 `targetOrigin` 恢复为 `*`（扩展壳仍按 `e.source` 校验消息方向），避免 fork 的 `ancestorOrigins` 与页面 URL 不一致导致消息被浏览器静默丢弃；绑定失败不再静默吞错，改为输出日志并提示。
